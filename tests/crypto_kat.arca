@@ -1,7 +1,15 @@
-// Known Answer Test (KAT) for arca-crypto SHA-256
+// Known Answer & PQC Tests (OpenSSL 3.5.2): SHA-256, Ed25519, ML-DSA-65, ML-KEM-768, Hybrid X25519+ML-KEM-768
 
 extern fn arca_crypto_sha256_hex(input: string) -> string
+extern fn arca_ed25519_selftest(msg: string) -> i32
+extern fn arca_mldsa65_selftest(msg: string) -> i32
+extern fn arca_mlkem768_selftest() -> i32
+extern fn arca_hybrid_kem768_selftest() -> i32
 
 fn main() {
     println(arca_crypto_sha256_hex("hello"));
+    println(arca_ed25519_selftest("arca-ed25519"));
+    println(arca_mldsa65_selftest("arca-mldsa65-pqc"));
+    println(arca_mlkem768_selftest());
+    println(arca_hybrid_kem768_selftest());
 }

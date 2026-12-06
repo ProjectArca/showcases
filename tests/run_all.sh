@@ -18,21 +18,35 @@ done
 echo "=== 2. Running tests/lang_features.arca ==="
 (cd "$ARCA_REPO" && "$ARCA_CLI" run "$ROOT_DIR/tests/lang_features.arca")
 
-echo "=== 3. Running Crypto SHA-256 KAT vs shasum ==="
+echo "=== 3. Running Crypto SHA-256 KAT & OpenSSL 3.5.2 PQC (ML-DSA-65, ML-KEM-768, Hybrid) ==="
 (cd "$ARCA_REPO" && "$ARCA_CLI" build "$ROOT_DIR/tests/crypto_kat.arca")
-RT_DIR=$(ls -dt "$HOME/.arca/cache/rt-"* | head -n 1)
 zig cc -O2 -fno-strict-aliasing -fwrapv \
   "$ARCA_REPO/build/output.c" \
-  "$ROOT_DIR/../libs/arca-crypto/c_src/arca_crypto_shim.c" \
+  "$ROOT_DIR/../libs/arca-crypto/csrc/csprng.c" \
+  "$ROOT_DIR/../libs/arca-crypto/csrc/aead.c" \
+  "$ROOT_DIR/../libs/arca-crypto/csrc/sign.c" \
+  "$ROOT_DIR/../libs/arca-crypto/csrc/kem.c" \
+  "$ARCA_REPO/library/runtime/arca_runtime.c" \
+  "$ARCA_REPO/library/net/http.c" \
+  "$ARCA_REPO/library/net/socket.c" \
+  "$ARCA_REPO/library/alloc/arena.c" \
   -I "$ARCA_REPO/library/runtime" \
-  "$RT_DIR/arca_runtime.o" "$RT_DIR/http.o" "$RT_DIR/socket.o" "$RT_DIR/arena.o" \
-  -lpthread -lm -o /tmp/showcases_kat
-ACTUAL=$(/tmp/showcases_kat)
-EXPECTED=$(printf "hello" | shasum -a 256 | awk '{print $1}')
-echo "Actual:   $ACTUAL"
-echo "Expected: $EXPECTED"
-if [ "$ACTUAL" != "$EXPECTED" ]; then
-  echo "FAIL: SHA-256 KAT mismatch!"
+  -I /opt/homebrew/opt/openssl@3/include \
+  -L/opt/homebrew/opt/openssl@3/lib -lcrypto -lpthread -lm \
+  -o /tmp/showcases_kat
+OUT=$(/tmp/showcases_kat)
+echo "$OUT"
+ACTUAL_SHA=$(echo "$OUT" | sed -n '1p')
+EXPECTED_SHA=$(printf "hello" | shasum -a 256 | awk '{print $1}')
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+  echo "FAIL: SHA-256 KAT mismatch! got=$ACTUAL_SHA expected=$EXPECTED_SHA"
   exit 1
 fi
-echo "PASS: All showcases tests passed!"
+for line_num in 2 3 4 5; do
+  val=$(echo "$OUT" | sed -n "${line_num}p")
+  if [ "$val" != "1" ]; then
+    echo "FAIL: PQC/Sign test line $line_num returned '$val' (expected 1)"
+    exit 1
+  fi
+done
+echo "PASS: All showcases tests (incl. ML-DSA-65 & ML-KEM-768) passed!"
