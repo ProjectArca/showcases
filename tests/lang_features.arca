@@ -1,4 +1,4 @@
-// Automated Language Feature Test: Error Unions, Interfaces, Structs, Loops
+// Automated Language Feature Test: Error Unions (T ! E), ? Propagation, fail(), Interfaces, Structs, Loops
 
 interface Hasher {
     fn tag(self) -> string
@@ -16,9 +16,14 @@ extend FnvHasher {
 
 fn safe_div(a: i64, b: i64) -> i64 ! string {
     if b == 0 {
-        return "division by zero";
+        return fail("division by zero");
     }
     return a / b;
+}
+
+fn calc_ratio(x: i64, y: i64) -> i64 ! string {
+    let q = safe_div(x, y)?;
+    return q + 10;
 }
 
 fn fib(n: i64) -> i64 {
@@ -29,7 +34,8 @@ fn fib(n: i64) -> i64 {
 }
 
 fn main() {
-    let _r = safe_div(100, 5);
+    let _r = calc_ratio(100, 5);
+    let _err = calc_ratio(100, 0);
     let h = FnvHasher { seed: 2166136261 };
     println(h.tag());
     println(fib(10));
