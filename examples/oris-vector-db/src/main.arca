@@ -1,0 +1,158 @@
+// OrisVectorDB: Persistent HTTP Vector Database powered by arca-web, arca-sqlite,
+// and arca-native ARM NEON SIMD + FrameArena (Pure Arca).
+
+import { get as env_get } from "std/env"
+import { parse_int } from "std/string"
+import { App } from "arca-web"
+import { Context } from "arca-web/context"
+import { json_escape, json_get } from "arca-web/json"
+import { Database } from "arca-sqlite"
+import { simd_cosine_ptr, simd_parse_csv_ptr } from "arca-native"
+import { FrameArena } from "arca-native/arena"
+
+fn db_path() -> string {
+    let p = env_get("ORIS_DB_PATH")
+    if p != "" { return p }
+    "/tmp/oris_vector_db.sqlite"
+}
+
+fn vec_dims() -> i32 {
+    let d = env_get("ORIS_DIMS")
+    if d != "" {
+        let parsed = parse_int(d)
+        if parsed > 0 && parsed <= 64 { return parsed }
+    }
+    4
+}
+
+fn open_db() -> Database ! string {
+    let db = Database.open(db_path())?
+    let _rc = db.exec_raw("CREATE TABLE IF NOT EXISTS vectors (id TEXT PRIMARY KEY, text TEXT NOT NULL, vec TEXT NOT NULL)")
+    db
+}
+
+fn handle_health(ctx: Context) -> i32 {
+    ctx.reply_json(200, `{"status":"ok","engine":"oris-vector-db","simd":"neon"}`)
+}
+
+fn upsert_inner(ctx: Context) -> i32 ! string {
+    let body = ctx.body()
+    let id = json_get(body, "id")
+    let text = json_get(body, "text")
+    let vec = json_get(body, "vec")
+    if id == "" || vec == "" {
+        return ctx.reply_err(400, "id and vec are required")
+    }
+
+    let db = open_db()?
+    defer db.close()
+    let stmt = db.prepare("INSERT OR REPLACE INTO vectors (id, text, vec) VALUES (?1, ?2, ?3)")?
+    stmt.bind_str(1, id)
+    stmt.bind_str(2, text)
+    stmt.bind_str(3, vec)
+    let _s = stmt.step()
+    stmt.finalize()
+    ctx.reply_json(200, `{"ok":true,"id":"${json_escape(id)}"}`)
+}
+
+fn handle_upsert(ctx: Context) -> i32 {
+    let r = upsert_inner(ctx)
+    if r.is_err { return ctx.reply_err(500, r.err) }
+    r.ok
+}
+
+fn search_inner(ctx: Context) -> i32 ! string {
+    let body = ctx.body()
+    let qvec = json_get(body, "vec")
+    if qvec == "" {
+        return ctx.reply_err(400, "vec is required")
+    }
+
+    let dims = vec_dims()
+    let arena = FrameArena.new(65536)
+    defer arena.destroy()
+    let qbuf = arena.alloc_simd(512)
+    let cbuf = arena.alloc_simd(512)
+    if qbuf == 0 || cbuf == 0 {
+        return ctx.reply_err(500, "arena alloc failed")
+    }
+
+    let q_count = simd_parse_csv_ptr(qbuf, dims, qvec)
+    if q_count <= 0 {
+        return ctx.reply_err(400, "invalid query vector")
+    }
+
+    let db = open_db()?
+    defer db.close()
+    let stmt = db.prepare("SELECT id, text, vec FROM vectors ORDER BY id")?
+
+    let mut best_id = ""
+    let mut best_text = ""
+    let mut best_score = -2.0
+    let mut scanned = 0
+
+    while stmt.next_row() {
+        let row = stmt.row()
+        let rid = row.get_str(0)
+        let rtext = row.get_str(1)
+        let rvec = row.get_str(2)
+        let parsed = simd_parse_csv_ptr(cbuf, dims, rvec)
+        if parsed > 0 {
+            let sim = simd_cosine_ptr(qbuf, cbuf, dims)
+            if scanned == 0 || sim > best_score {
+                best_score = sim
+                best_id = rid
+                best_text = rtext
+            }
+        }
+        scanned += 1
+    }
+    stmt.finalize()
+    arena.reset()
+
+    if scanned == 0 {
+        return ctx.reply_json(200, `{"best_id":"","best_text":"","score":0.0,"scanned":0}`)
+    }
+    ctx.reply_json(200, `{"best_id":"${json_escape(best_id)}","best_text":"${json_escape(best_text)}","score":${best_score},"scanned":${scanned}}`)
+}
+
+fn handle_search(ctx: Context) -> i32 {
+    let r = search_inner(ctx)
+    if r.is_err { return ctx.reply_err(500, r.err) }
+    r.ok
+}
+
+fn stats_inner(ctx: Context) -> i32 ! string {
+    let db = open_db()?
+    defer db.close()
+    let count = db.query_int("SELECT count(*) FROM vectors")
+    ctx.reply_json(200, `{"count":${count},"dims":${vec_dims()}}`)
+}
+
+fn handle_stats(ctx: Context) -> i32 {
+    let r = stats_inner(ctx)
+    if r.is_err { return ctx.reply_err(500, r.err) }
+    r.ok
+}
+
+fn main() -> i32 ! string {
+    let db = open_db()?
+    db.close()
+
+    let raw_port = env_get("PORT")
+    let mut port = 8795
+    if raw_port != "" {
+        let p = parse_int(raw_port)
+        if p > 0 { port = p }
+    }
+
+    let app = App.bind(port)?
+    app.get_fn("/health", handle_health)
+    app.get_fn("/stats", handle_stats)
+    app.post_fn("/upsert", handle_upsert)
+    app.post_fn("/search", handle_search)
+
+    println(`OrisVectorDB listening on http://127.0.0.1:${port}`)
+    app.serve()
+    0
+}

@@ -53,13 +53,38 @@ for line_num in 2 3 4 5; do
   fi
 done
 echo "PASS: All showcases tests (incl. ML-DSA-65 & ML-KEM-768) passed!"
+run_with_timeout() {
+  local secs="$1"
+  shift
+  python3 - "$secs" "$@" <<'PY'
+import os, signal, subprocess, sys
+timeout = int(sys.argv[1])
+cmd = sys.argv[2:]
+p = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=timeout))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    sys.stderr.write(f"TIMEOUT: {' '.join(cmd)} exceeded {timeout}s\n")
+    sys.exit(124)
+PY
+}
+export ARCA_RUN_TIMEOUT_SECS="${ARCA_RUN_TIMEOUT_SECS:-30}"
+
 echo "=== 4. Running arca-notes IPC round-trip test ==="
-"$ROOT_DIR/tests/notes_ipc_test.sh"
+run_with_timeout 45 "$ROOT_DIR/tests/notes_ipc_test.sh"
 echo "=== 5. Running LumbungS3 E2E test ==="
-"$ROOT_DIR/tests/lumbung_s3_test.sh"
+run_with_timeout 60 "$ROOT_DIR/tests/lumbung_s3_test.sh"
 echo "=== 6. Running MyAiRouter E2E test ==="
-"$ROOT_DIR/tests/my_ai_router_test.sh"
+run_with_timeout 60 "$ROOT_DIR/tests/my_ai_router_test.sh"
 echo "=== 7. Running KilatJS E2E test ==="
-"$ROOT_DIR/tests/kilat_js_test.sh"
+run_with_timeout 60 "$ROOT_DIR/tests/kilat_js_test.sh"
 echo "=== 8. Running ArcaKV RESP E2E test ==="
-"$ROOT_DIR/tests/run_kv_e2e.sh"
+run_with_timeout 60 "$ROOT_DIR/tests/run_kv_e2e.sh"
+echo "=== 9. Running OrisVectorDB SIMD & persistence E2E test ==="
+run_with_timeout 60 "$ROOT_DIR/tests/oris_vector_db_test.sh"
+echo "=== 10. Running ForgeADE Native FrameArena & Canvas E2E test ==="
+run_with_timeout 45 "$ROOT_DIR/tests/forge_ade_test.sh"

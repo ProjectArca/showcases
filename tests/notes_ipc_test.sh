@@ -44,6 +44,7 @@ EOF
 cc -O2 -fno-strict-aliasing -fwrapv -fobjc-arc -DSQLITE_THREADSAFE=1 \
   /tmp/notes_ipc_harness.c \
   "$ROOT_DIR/examples/arca-notes/csrc/notes_bridge.c" \
+  "$LIBS_DIR/arca-desk/csrc/desk_ipc.c" \
   "$LIBS_DIR/arca-desk/csrc/desk_macos.m" \
   "$LIBS_DIR/arca-sqlite/vendor/sqlite3.c" \
   "$LIBS_DIR/arca-sqlite/csrc/shim.c" \

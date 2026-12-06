@@ -1,0 +1,85 @@
+// ForgeADE Native Prototype (Pure Arca)
+// Demonstrates 60 FPS Canvas2D text/rect rendering, InputLoop keyboard events,
+// and O(1) FrameArena reset with zero cumulative heap/arena leak across frames.
+
+import { get as env_get } from "std/env"
+import { parse_int } from "std/string"
+import { Instant } from "std/time"
+import { NativeWindow } from "arca-native"
+import { FrameArena } from "arca-native/arena"
+import { Canvas2D } from "arca-native/canvas"
+import { InputLoop } from "arca-native/input"
+
+fn rgb(r: i32, g: i32, b: i32) -> i32 {
+    (r * 65536) + (g * 256) + b
+}
+
+fn main() -> i32 {
+    let open_gui = env_get("FORGE_ADE_GUI") == "1"
+    if open_gui {
+        let _w = NativeWindow.open("ForgeADE Native", 1024, 720)
+    }
+
+    let raw_frames = env_get("FORGE_ADE_FRAMES")
+    let mut frames = 120
+    if raw_frames != "" {
+        let parsed = parse_int(raw_frames)
+        if parsed > 0 { frames = parsed }
+    }
+
+    let canvas = Canvas2D.new(800, 600)
+    let arena = FrameArena.new(1048576)
+    let input = InputLoop.new(60)
+
+    let t0 = Instant.now()
+    let mut events_processed = 0
+    let mut last_key = 0
+    let mut cursor_x = 40
+    let mut glyph_pixels: i64 = 0
+    let mut frame = 0
+
+    while frame < frames {
+        // Inject a synthetic key-press + cursor motion event every frame
+        let code = 65 + (frame % 26)
+        input.push(1, code, 40 + (frame % 200), 120)
+        let ev_kind = input.poll()
+        if ev_kind == 1 {
+            last_key = input.last_code()
+            cursor_x = input.last_x()
+            events_processed += 1
+        }
+
+        // Allocate 4 KB transient per-frame vertex/command scratchpad in FrameArena
+        let scratch = arena.alloc_simd(4096)
+        if scratch == 0 {
+            println("ERROR: FrameArena exhausted")
+            return 1
+        }
+
+        // Render editor background, sidebar, active line, cursor caret, and code text
+        canvas.clear(rgb(20, 24, 32))
+        canvas.scissor(0, 0, 800, 600)
+        canvas.fill_rect(0, 0, 180, 600, rgb(28, 34, 45))
+        canvas.fill_rect(180, 114, 620, 22, rgb(38, 49, 66))
+        canvas.fill_rect(180 + cursor_x, 116, 3, 18, rgb(97, 175, 239))
+        glyph_pixels += canvas.draw_text(196, 120, "fn main() -> i32 ! string { 0 }", rgb(229, 233, 240))
+
+        // Reset FrameArena O(1) at end of every frame
+        arena.reset()
+        frame += 1
+    }
+
+    let elapsed_ms = t0.elapsed_ms()
+    let used_after_reset = arena.used_bytes()
+    let peak_bytes = arena.peak_bytes()
+    let caret_px = canvas.pixel(180 + cursor_x + 1, 120)
+
+    canvas.destroy()
+    arena.destroy()
+
+    println(`{"app":"forge-ade-proto","frames":${frames},"events":${events_processed},"last_key":${last_key},"used_after_reset":${used_after_reset},"peak_bytes":${peak_bytes},"glyph_pixels":${glyph_pixels},"caret_px":${caret_px},"elapsed_ms":${elapsed_ms}}`)
+    if used_after_reset != 0 || peak_bytes != 4096 || events_processed != frames || glyph_pixels <= 0 {
+        return 1
+    }
+    0
+}
