@@ -35,14 +35,14 @@ fn dispatch_route(db: Database, ctx: Context, rid: i64, static_dir: string, star
         if r.is_err { return ctx.reply_err(500, r.err) }
         return r.ok
     }
-    let idx = static_dir + "/index.html"
+    let idx = `${static_dir}/index.html`
     if exists(idx) {
         return ctx.reply_file(200, "text/html; charset=utf-8", "", idx)
     }
     ctx.reply_not_found()
 }
 
-fn main() -> i32 {
+fn main() -> i32 ! string {
     let cli = CliApp.new("my-ai-router", "0.2026.12", "Arca Multi-Provider AI Gateway")
     defer cli.free()
     let def_port = parse_int(env_or("PORT", "20128"))
@@ -52,35 +52,18 @@ fn main() -> i32 {
     cli.flag_str("storage", "w", false, env_or("MYAIROUTER_STATIC_DIR", "./web/dist"), "Static UI directory")
     cli.flag_i32("rate-limit", "r", false, def_rate, "Max chat requests per minute")
 
-    let parsed = cli.parse_os()
-    if parsed.is_err {
-        println("ERROR: " + parsed.err)
-        return 1
-    }
-    if !parsed.ok { return 0 }
+    if !cli.parse_os()? { return 0 }
 
     let port = cli.get_i32("port")
     let db_path = cli.get_str("db")
     let static_dir = cli.get_str("storage")
     let rate_max = cli.get_i32("rate-limit")
     if port <= 0 {
-        println("ERROR: invalid port")
-        return 1
+        return fail("invalid port")
     }
 
-    let db_res = init_db(db_path)
-    if db_res.is_err {
-        println("ERROR: " + db_res.err)
-        return 1
-    }
-    let db = db_res.ok
-
-    let app_res = App.bind(port)
-    if app_res.is_err {
-        println("ERROR: " + app_res.err)
-        return 1
-    }
-    let app = app_res.ok
+    let db = init_db(db_path)?
+    let app = App.bind(port)?
     register_routes(app)
 
     let c_mw = cors()

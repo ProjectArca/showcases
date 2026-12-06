@@ -18,7 +18,7 @@ fn serve_client(fd: i32, store: KvStore) {
     loop {
         let chunk = recv(fd)
         if chunk == "" { break }
-        buf = buf + chunk
+        buf += chunk
         let res = process_resp_buffer(fd, buf, store)
         buf = res.rest
         if res.should_close { break }
@@ -26,32 +26,25 @@ fn serve_client(fd: i32, store: KvStore) {
     net_close(fd)
 }
 
-fn main() -> i32 {
+fn main() -> i32 ! string {
     let cli = CliApp.new("arca-kv", "0.2026.12", "Mini Redis-Compatible RESP Server")
     defer cli.free()
     let def_port = parse_int(env_or("PORT", "6379"))
     cli.flag_i32("port", "p", false, def_port, "TCP RESP port")
     cli.flag_str("db", "d", false, env_or("ARCA_KV_SNAPSHOT", "./data/arca-kv.rdb"), "Snapshot file path")
 
-    let parsed = cli.parse_os()
-    if parsed.is_err {
-        println("ERROR: " + parsed.err)
-        return 1
-    }
-    if !parsed.ok { return 0 }
+    if !cli.parse_os()? { return 0 }
 
     let port = cli.get_i32("port")
     let snap_path = cli.get_str("db")
     if port <= 0 {
-        println("ERROR: invalid port")
-        return 1
+        return fail("invalid port")
     }
 
     let store = KvStore.open(snap_path)
     let listener = TcpListener.bind(port)
     if listener.fd < 0 {
-        println("ERROR: failed to bind TCP port")
-        return 1
+        return fail("failed to bind TCP port")
     }
 
     println("ArcaKV (Pure Arca RESP2 Server) listening on port:")

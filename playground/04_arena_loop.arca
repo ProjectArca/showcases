@@ -3,11 +3,11 @@ extern fn arca_request_arena_reset()
 
 fn main() {
     let _a = arca_request_arena();
-    let i = 0;
-    let acc = 0;
+    let mut i = 0
+    let mut acc = 0
     while i < 1000 {
-        acc = acc + i;
-        i = i + 1;
+        acc += i
+        i += 1
     }
     arca_request_arena_reset();
     println(acc);

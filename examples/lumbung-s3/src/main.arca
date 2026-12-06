@@ -12,8 +12,11 @@ import { handle_buckets, handle_keys, handle_lifecycle, handle_metrics, handle_s
 import { env_or, init_storage, verify_auth_json } from "./db"
 import { handle_objects } from "./objects"
 
+fn handle_health(ctx: Context) -> i32 {
+    ctx.reply_json(200, `{"status":"ok"}`)
+}
+
 fn dispatch_route(db: Database, ctx: Context, rid: i64, storage_dir: string, static_dir: string) -> i32 {
-    if rid == 1 { return ctx.reply_json(200, "{\"status\":\"ok\"}") }
     if rid == 2 {
         let r = handle_auth(db, ctx)
         if r.is_err { return ctx.reply_err(500, r.err) }
@@ -53,7 +56,7 @@ fn dispatch_route(db: Database, ctx: Context, rid: i64, storage_dir: string, sta
         if r.is_err { return ctx.reply_err(500, r.err) }
         return r.ok
     }
-    let idx_path = static_dir + "/index.html"
+    let idx_path = `${static_dir}/index.html`
     if exists(idx_path) {
         return ctx.reply_file(200, "text/html; charset=utf-8", "", idx_path)
     }
@@ -61,7 +64,7 @@ fn dispatch_route(db: Database, ctx: Context, rid: i64, storage_dir: string, sta
 }
 
 fn register_routes(app: App) {
-    app.get("/health", 1)
+    app.get_fn("/health", handle_health)
     let api = app.scope("/api")
     api.any("/auth", 2)
     api.any("/auth/*sub", 2)
@@ -78,7 +81,7 @@ fn register_routes(app: App) {
     app.any("/objects/:bucket/*key", 8)
 }
 
-fn main() -> i32 {
+fn main() -> i32 ! string {
     let cli = CliApp.new("lumbung-s3", "0.2026.12", "Arca S3-Compatible Object Storage")
     defer cli.free()
     let def_port = parse_int(env_or("PORT", "9000"))
@@ -87,35 +90,18 @@ fn main() -> i32 {
     cli.flag_str("storage", "s", false, env_or("LUMBUNG_STORAGE_DIR", "./data"), "Object blob directory")
     cli.flag_str("static", "w", false, env_or("LUMBUNG_STATIC_DIR", "./dist"), "Static SPA directory")
 
-    let parsed = cli.parse_os()
-    if parsed.is_err {
-        println("ERROR: " + parsed.err)
-        return 1
-    }
-    if !parsed.ok { return 0 }
+    if !cli.parse_os()? { return 0 }
 
     let port = cli.get_i32("port")
     let db_path = cli.get_str("db")
     let storage_dir = cli.get_str("storage")
     let static_dir = cli.get_str("static")
     if port <= 0 {
-        println("ERROR: invalid port")
-        return 1
+        return fail("invalid port")
     }
 
-    let db_res = init_storage(db_path, storage_dir)
-    if db_res.is_err {
-        println("ERROR: " + db_res.err)
-        return 1
-    }
-    let db = db_res.ok
-
-    let app_res = App.bind(port)
-    if app_res.is_err {
-        println("ERROR: " + app_res.err)
-        return 1
-    }
-    let app = app_res.ok
+    let db = init_storage(db_path, storage_dir)?
+    let app = App.bind(port)?
     register_routes(app)
     let c_mw = cors()
 
@@ -129,7 +115,12 @@ fn main() -> i32 {
             continue
         }
         let rid = app.dispatch(ctx)
-        dispatch_route(db, ctx, rid, storage_dir, static_dir)
+        if app.router.has_fn(rid) {
+            let h = app.router.get_handler(rid)
+            h(ctx)
+        } else {
+            dispatch_route(db, ctx, rid, storage_dir, static_dir)
+        }
         ctx.finish_log(app.log)
     }
     0
