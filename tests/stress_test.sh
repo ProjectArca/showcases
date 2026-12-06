@@ -97,6 +97,8 @@ RSS_A_AFTER=$(ps -o rss= -p "$PID_A" | tr -d ' ')
 echo "Final RSS (KB):   mini-lumbung=${RSS_L_AFTER}KB, my-ai-router=${RSS_A_AFTER}KB"
 
 if command -v leaks >/dev/null 2>&1; then
+  echo "=== macOS leaks check (mini-lumbung) ==="
+  leaks "$PID_L" | tail -n 5 || true
   echo "=== macOS leaks check (my-ai-router) ==="
   leaks "$PID_A" | tail -n 5 || true
 fi

@@ -25,7 +25,7 @@ int32_t ai_router_serve_sse(int32_t port) {
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
     if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) { close(srv); return -1; }
-    if (listen(srv, 128) < 0) { close(srv); return -1; }
+    if (listen(srv, 1024) < 0) { close(srv); return -1; }
 
     printf("MyAiRouter SSE listening on 127.0.0.1:%d\n", port);
     fflush(stdout);
