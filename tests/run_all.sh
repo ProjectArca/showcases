@@ -50,3 +50,5 @@ for line_num in 2 3 4 5; do
   fi
 done
 echo "PASS: All showcases tests (incl. ML-DSA-65 & ML-KEM-768) passed!"
+echo "=== 4. Running arca-notes IPC round-trip test ==="
+"$ROOT_DIR/tests/notes_ipc_test.sh"
