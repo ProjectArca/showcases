@@ -19,7 +19,7 @@ echo "=== 2. Running tests/lang_features.arca ==="
 (cd "$ARCA_REPO" && "$ARCA_CLI" run "$ROOT_DIR/tests/lang_features.arca")
 
 echo "=== 3. Running Crypto SHA-256 KAT & OpenSSL 3.5.2 PQC (ML-DSA-65, ML-KEM-768, Hybrid) ==="
-(cd "$ARCA_REPO" && "$ARCA_CLI" build "$ROOT_DIR/tests/crypto_kat.arca")
+(cd "$ARCA_REPO" && "$ARCA_CLI" build --emit-c "$ROOT_DIR/tests/crypto_kat.arca")
 zig cc -O2 -fno-strict-aliasing -fwrapv \
   "$ARCA_REPO/build/output.c" \
   "$ROOT_DIR/../libs/arca-crypto/csrc/csprng.c" \
@@ -27,7 +27,10 @@ zig cc -O2 -fno-strict-aliasing -fwrapv \
   "$ROOT_DIR/../libs/arca-crypto/csrc/sign.c" \
   "$ROOT_DIR/../libs/arca-crypto/csrc/kem.c" \
   "$ARCA_REPO/library/runtime/arca_runtime.c" \
+  "$ARCA_REPO/library/runtime/arca_collections.c" \
+  "$ARCA_REPO/library/runtime/arca_rt_extra.c" \
   "$ARCA_REPO/library/net/http.c" \
+  "$ARCA_REPO/library/net/http_client.c" \
   "$ARCA_REPO/library/net/socket.c" \
   "$ARCA_REPO/library/alloc/arena.c" \
   -I "$ARCA_REPO/library/runtime" \

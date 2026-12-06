@@ -5,11 +5,6 @@ arca = "0.2026.12"
 edition = "2026"
 
 [dependencies]
-arca-web = { git = "https://github.com/ProjectArca/arca-web.git", branch = "main" }
-arca-sqlite = { git = "https://github.com/ProjectArca/arca-sqlite.git", branch = "main" }
+arca-web = { path = "../../../libs/arca-web" }
+arca-sqlite = { path = "../../../libs/arca-sqlite" }
 arca-crypto = { git = "https://github.com/ProjectArca/arca-crypto.git", branch = "main" }
-
-[c_sources]
-files = ["csrc/lumbung_db.c", "csrc/lumbung_auth.c", "csrc/lumbung_storage.c", "csrc/lumbung_http.c"]
-include_dirs = ["csrc", "/opt/homebrew/opt/openssl@3/include"]
-flags = ["-O2", "-DSQLITE_THREADSAFE=1", "-L/opt/homebrew/opt/openssl@3/lib", "-lcrypto"]

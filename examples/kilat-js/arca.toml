@@ -5,10 +5,5 @@ arca = "0.2026.12"
 edition = "2026"
 
 [dependencies]
-arca-web = { git = "https://github.com/ProjectArca/arca-web.git", branch = "main" }
+arca-web = { path = "../../../libs/arca-web" }
 arca-crypto = { git = "https://github.com/ProjectArca/arca-crypto.git", branch = "main" }
-
-[c_sources]
-files = ["csrc/kilat_server.c"]
-include_dirs = ["csrc", "/opt/homebrew/opt/openssl@3/include"]
-flags = ["-O3", "-L/opt/homebrew/opt/openssl@3/lib", "-lcrypto"]
