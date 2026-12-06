@@ -1,0 +1,18 @@
+interface Greeter {
+    fn greet(self, name: string) -> string
+}
+
+struct FormalGreeter implements Greeter {
+    prefix: string
+}
+
+extend FormalGreeter {
+    fn greet(self, name: string) -> string {
+        self.prefix + " " + name
+    }
+}
+
+fn main() {
+    let g = FormalGreeter { prefix: "Welcome," };
+    println(g.greet("Arca"));
+}

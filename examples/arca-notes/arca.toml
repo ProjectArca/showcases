@@ -1,0 +1,14 @@
+[package]
+name = "arca-notes"
+version = "0.2026.12"
+arca = "0.2026.12"
+edition = "2026"
+
+[dependencies]
+arca-desk = { git = "https://github.com/ProjectArca/arca-desk", tag = "0.2026.12" }
+arca-sqlite = { git = "https://github.com/ProjectArca/arca-sqlite", tag = "0.2026.12" }
+
+[c_sources]
+files = ["csrc/notes_bridge.c"]
+include_dirs = ["csrc"]
+flags = ["-O2"]

@@ -1,0 +1,47 @@
+// MyAiRouter Vertical Slice Prototype in Arca (Fase 1)
+// Demonstrates: interface/implements, T ! E error union, Per-Request Arena, and HTTP/SSE routing.
+
+interface LlmProvider {
+    fn endpoint(self) -> string
+}
+
+struct OpenAiProvider implements LlmProvider {
+    base_url: string
+}
+
+extend OpenAiProvider {
+    fn endpoint(self) -> string {
+        self.base_url
+    }
+}
+
+extern fn arca_request_arena() -> i64
+extern fn arca_request_arena_reset()
+extern fn arca_http_get(url: string) -> string
+extern fn arca_http_sse_begin(fd: i32) -> i32
+extern fn arca_http_sse_send(fd: i32, event: string, data: string) -> i32
+extern fn arca_http_stream_forward(client_fd: i32, url: string, method: string, body: string) -> i32
+
+fn validate_port(port: i64) -> i64 ! string {
+    if port <= 0 {
+        return "invalid port";
+    }
+    return port;
+}
+
+fn route_chat_completion(provider_url: string, prompt: string) -> string {
+    let _arena = arca_request_arena();
+    println("Routing prompt to upstream LLM:");
+    println(provider_url);
+    println(prompt);
+    arca_request_arena_reset();
+    return "data: {\"choices\":[{\"delta\":{\"content\":\"Hello from MyAiRouter\"}}]}\n\n";
+}
+
+fn main() {
+    let _port = validate_port(8080);
+    let provider = OpenAiProvider { base_url: "http://127.0.0.1:11434/v1/chat/completions" };
+    let sse_chunk = route_chat_completion(provider.base_url, "ping");
+    println(sse_chunk);
+    println("MyAiRouter vertical slice ready.");
+}

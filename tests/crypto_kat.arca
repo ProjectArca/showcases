@@ -1,0 +1,7 @@
+// Known Answer Test (KAT) for arca-crypto SHA-256
+
+extern fn arca_crypto_sha256_hex(input: string) -> string
+
+fn main() {
+    println(arca_crypto_sha256_hex("hello"));
+}

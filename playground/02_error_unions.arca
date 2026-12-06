@@ -1,0 +1,12 @@
+fn parse_port(p: i64) -> i64 ! string {
+    if p <= 0 {
+        return "port must be positive";
+    }
+    return p;
+}
+
+fn main() {
+    let _ok = parse_port(8080);
+    let _err = parse_port(-1);
+    println("Error union playground OK");
+}

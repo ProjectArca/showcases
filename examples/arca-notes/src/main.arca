@@ -1,0 +1,18 @@
+// App 3: arca-notes (arca-desk WKWebView + arca-sqlite)
+
+extern fn arca_sqlite_open(path: string) -> i64
+extern fn arca_sqlite_exec(handle: i64, sql: string) -> i32
+extern fn arca_desk_window_create(title: string, width: i32, height: i32, frameless: i32) -> i64
+extern fn arca_desk_load_html(win: i64, html: string) -> i32
+extern fn arca_desk_run(win: i64) -> i32
+extern fn notes_init_ipc(db_handle: i64) -> i32
+
+fn main() {
+    let db = arca_sqlite_open("/tmp/arca_notes.db");
+    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);");
+    notes_init_ipc(db);
+
+    let win = arca_desk_window_create("Arca Notes", 760, 560, 0);
+    arca_desk_load_html(win, "<html><body style='font-family:-apple-system;padding:24px'><h2>Arca Notes (WKWebView + SQLite)</h2><input id='t' placeholder='Title'/><br><textarea id='b' placeholder='Note...'></textarea><br><button onclick=\"window.arca.invoke('save_note',{title:t.value,body:b.value}).then(r=>out.innerText=JSON.stringify(r,null,2))\">Save Note</button><pre id='out'></pre></body></html>");
+    arca_desk_run(win);
+}

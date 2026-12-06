@@ -1,0 +1,36 @@
+// Automated Language Feature Test: Error Unions, Interfaces, Structs, Loops
+
+interface Hasher {
+    fn tag(self) -> string
+}
+
+struct FnvHasher implements Hasher {
+    seed: i64
+}
+
+extend FnvHasher {
+    fn tag(self) -> string {
+        "fnv1a"
+    }
+}
+
+fn safe_div(a: i64, b: i64) -> i64 ! string {
+    if b == 0 {
+        return "division by zero";
+    }
+    return a / b;
+}
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn main() {
+    let _r = safe_div(100, 5);
+    let h = FnvHasher { seed: 2166136261 };
+    println(h.tag());
+    println(fib(10));
+}
