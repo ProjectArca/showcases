@@ -1,0 +1,8 @@
+[package]
+name = "bench-sqlite-arca"
+version = "0.2026.12"
+arca = "0.2026.12"
+edition = "2026"
+
+[dependencies]
+arca-sqlite = { path = "../../../../libs/arca-sqlite" }

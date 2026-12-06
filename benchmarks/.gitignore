@@ -1,0 +1,5 @@
+*/rust/target/
+*.db
+*.db-wal
+*.db-shm
+arca.lock

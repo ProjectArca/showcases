@@ -1,0 +1,31 @@
+import { get } from "std/env"
+import { parse_int } from "std/string"
+import { App } from "arca-web"
+
+fn main() -> i32 {
+    let p_str = get("PORT")
+    let port: i32 = if p_str != "" { parse_int(p_str) } else { 18081 }
+    let app_res = App.bind(port)
+    if app_res.is_err { return 1 }
+    let app = app_res.ok
+
+    app.get("/json", 1)
+    app.get("/users/:id", 2)
+    app.post("/echo", 3)
+
+    println("READY")
+    loop {
+        let ctx = app.next()
+        let rid = app.dispatch(ctx)
+        if rid == 1 {
+            ctx.reply_json(200, "{\"message\":\"hello\",\"ok\":true}")
+        } else if rid == 2 {
+            ctx.reply_json(200, "{\"id\":\"" + ctx.param("id") + "\",\"role\":\"member\"}")
+        } else if rid == 3 {
+            ctx.reply_json(200, ctx.body())
+        } else {
+            ctx.reply_not_found()
+        }
+    }
+    0
+}
