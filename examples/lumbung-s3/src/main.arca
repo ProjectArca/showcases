@@ -1,24 +1,25 @@
-// LumbungS3 MVP (CR-04): S3-compatible object storage using arca-web, arca-sqlite, arca-crypto & ? propagation
+// LumbungS3 Full-Feature Port in Arca (v0.2026.12)
+// Uses arca-web, arca-sqlite (SQLite WAL), arca-crypto (OpenSSL 3.5.2), and Per-Request Arena.
 
-extern fn lumbung_s3_init_db(db_path: string) -> i32
-extern fn lumbung_s3_serve(port: i32) -> i32
+extern fn lumbung_init_app(db_path: string, storage_dir: string, static_dir: string) -> i32
+extern fn lumbung_serve(port: i32) -> i32
 
-fn bootstrap_s3(db_path: string, port: i64) -> i64 ! string {
+fn bootstrap_lumbung(db_path: string, storage_dir: string, static_dir: string, port: i64) -> i64 ! string {
     if port <= 0 {
         return fail("invalid port");
     }
-    if lumbung_s3_init_db(db_path) != 0 {
-        return fail("failed to initialize SQLite WAL database");
+    if lumbung_init_app(db_path, storage_dir, static_dir) != 0 {
+        return fail("failed to initialize LumbungS3 SQLite WAL & storage");
     }
     return port;
 }
 
-fn start_server(db_path: string, port: i64) -> i64 ! string {
-    let valid_port = bootstrap_s3(db_path, port)?;
-    lumbung_s3_serve(18082);
+fn start_lumbung() -> i64 ! string {
+    let valid_port = bootstrap_lumbung("./data/lumbung.db", "./data", "./dist", 9000)?;
+    lumbung_serve(9000);
     return valid_port;
 }
 
 fn main() {
-    let _res = start_server("/tmp/lumbung_s3.db", 18082);
+    let _res = start_lumbung();
 }

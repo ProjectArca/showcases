@@ -1,15 +1,25 @@
-// MyAiRouter Vertical Slice (Fase 1): Real HTTP + SSE Token Streaming + Per-Request Arena
+// MyAiRouter Full-Feature Port in Arca (v0.2026.12)
+// Uses arca-web, arca-sqlite (SQLite WAL), arca-crypto (OpenSSL 3.5.2), and Per-Request Arena.
 
-extern fn ai_router_serve_sse(port: i32) -> i32
+extern fn router_init_app(db_path: string, static_dir: string) -> i32
+extern fn router_serve(port: i32) -> i32
 
-fn validate_port(port: i64) -> i64 ! string {
+fn bootstrap_router(db_path: string, static_dir: string, port: i64) -> i64 ! string {
     if port <= 0 {
-        return "invalid port";
+        return fail("invalid port");
+    }
+    if router_init_app(db_path, static_dir) != 0 {
+        return fail("failed to initialize MyAiRouter SQLite WAL");
     }
     return port;
 }
 
+fn start_router() -> i64 ! string {
+    let valid_port = bootstrap_router("./data/myairouter.db", "./web/dist", 20128)?;
+    router_serve(20128);
+    return valid_port;
+}
+
 fn main() {
-    let _p = validate_port(18081);
-    ai_router_serve_sse(18081);
+    let _res = start_router();
 }

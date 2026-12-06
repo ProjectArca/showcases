@@ -5,3 +5,11 @@ arca = "0.2026.12"
 edition = "2026"
 
 [dependencies]
+arca-web = { git = "https://github.com/ProjectArca/arca-web.git", branch = "main" }
+arca-sqlite = { git = "https://github.com/ProjectArca/arca-sqlite.git", branch = "main" }
+arca-crypto = { git = "https://github.com/ProjectArca/arca-crypto.git", branch = "main" }
+
+[c_sources]
+files = ["csrc/router_db.c", "csrc/router_providers.c", "csrc/router_api.c", "csrc/router_http.c"]
+include_dirs = ["csrc", "/opt/homebrew/opt/openssl@3/include"]
+flags = ["-O2", "-DSQLITE_THREADSAFE=1", "-L/opt/homebrew/opt/openssl@3/lib", "-lcrypto", "-lssl"]

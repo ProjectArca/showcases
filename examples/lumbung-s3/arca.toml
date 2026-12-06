@@ -10,6 +10,6 @@ arca-sqlite = { git = "https://github.com/ProjectArca/arca-sqlite.git", branch =
 arca-crypto = { git = "https://github.com/ProjectArca/arca-crypto.git", branch = "main" }
 
 [c_sources]
-files = ["csrc/s3_engine.c"]
+files = ["csrc/lumbung_db.c", "csrc/lumbung_auth.c", "csrc/lumbung_storage.c", "csrc/lumbung_http.c"]
 include_dirs = ["csrc", "/opt/homebrew/opt/openssl@3/include"]
 flags = ["-O2", "-DSQLITE_THREADSAFE=1", "-L/opt/homebrew/opt/openssl@3/lib", "-lcrypto"]
