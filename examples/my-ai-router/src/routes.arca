@@ -8,7 +8,7 @@ import { Database } from "arca-sqlite"
 import { Context } from "arca-web/context"
 import { JsonBuilder } from "arca-web/json"
 import { http_call } from "arca-web/sse"
-import { auth_gateway, record_trace } from "./db"
+import { auth_gateway, admin_authorized, record_trace } from "./db"
 
 export fn handle_models(db: Database, ctx: Context) -> i32 ! string {
     if auth_gateway(db, ctx)? == "" {
@@ -147,6 +147,9 @@ export fn handle_api(db: Database, ctx: Context, start_ms: i64) -> i32 ! string 
     let path = ctx.path()
     let body = ctx.body()
     let ts = to_string(unix_ms())
+    if path != "/api/health" && !admin_authorized(ctx) {
+        return ctx.reply_err(401, "Unauthorized")
+    }
 
     if path == "/api/health" {
         let up = (unix_ms() - start_ms) / 1000

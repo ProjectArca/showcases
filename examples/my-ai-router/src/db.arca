@@ -4,6 +4,7 @@ import { get as env_get } from "std/env"
 import { get as json_get } from "std/json"
 import { len, slice, starts_with, to_string } from "std/string"
 import { unix_ms } from "std/time"
+import { constant_time_eq } from "arca-crypto"
 import { Database } from "arca-sqlite"
 import { Migrator } from "arca-sqlite/migrator"
 import { QueryBuilder } from "arca-sqlite/query"
@@ -31,6 +32,14 @@ export fn init_db(db_path: string) -> Database ! string {
         db.exec("INSERT INTO settings (id, data) VALUES (1, '{\"requireLogin\":false,\"optimizerEnabled\":false}');")?
     }
     db
+}
+
+export fn admin_authorized(ctx: Context) -> bool {
+    let sec = env_get("MYAIROUTER_ADMIN_SECRET")
+    if sec == "" { return true }
+    let auth = ctx.header("Authorization")
+    if !starts_with(auth, "Bearer ") || len(auth) <= 7 { return false }
+    constant_time_eq(slice(auth, 7), sec)
 }
 
 export fn auth_gateway(db: Database, ctx: Context) -> string ! string {

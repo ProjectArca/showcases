@@ -4,6 +4,6 @@ version = 1
 [[package]]
 name = "arca-crypto"
 git = "https://github.com/ProjectArca/arca-crypto.git"
-tag = "0.2026.12-m3"
-commit = "3a705673a00dd63b5f36c694b16d76ee9444aa9d"
+tag = "0.2026.13"
+commit = "a78d471c9dd5840d95e45f4cb4644da3a1ce10ff"
 

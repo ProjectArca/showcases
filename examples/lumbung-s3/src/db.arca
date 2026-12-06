@@ -4,7 +4,7 @@ import { get as env_get } from "std/env"
 import { mkdir_all } from "std/fs"
 import { escape as json_escape, get as json_get } from "std/json"
 import { find, find_from, len, parse_i64, sub, to_string } from "std/string"
-import { b64_decode, sha256_hex } from "arca-crypto"
+import { b64_decode, constant_time_eq, sha256_hex } from "arca-crypto"
 import { Database } from "arca-sqlite"
 import { Migrator } from "arca-sqlite/migrator"
 import { Transaction } from "arca-sqlite/tx"
@@ -42,7 +42,7 @@ export fn verify_auth_json(ctx: Context) -> string {
     let sig = sub(tok, dot + 1, len(tok))
     if b64 == "" || sig == "" { return "" }
     let secret = env_or("ADMIN_PASSWORD", "lumbungs3admin")
-    if sig != sha256_hex(b64 + secret) { return "" }
+    if !constant_time_eq(sig, sha256_hex(b64 + secret)) { return "" }
     b64_decode(b64)
 }
 

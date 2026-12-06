@@ -2,14 +2,18 @@
 
 import { mkdir_all } from "std/fs"
 import { get as json_get } from "std/json"
-import { ends_with, len, parse_i64, parse_int, slice, split, sub, to_string } from "std/string"
+import { contains, ends_with, len, parse_i64, parse_int, slice, split, sub, to_string } from "std/string"
 import { unix_ms } from "std/time"
-import { sha256_file_hex, sha256_hex, uuid_v4 } from "arca-crypto"
+import { constant_time_eq, sha256_file_hex, sha256_hex, uuid_v4 } from "arca-crypto"
 import { Database } from "arca-sqlite"
 import { Context } from "arca-web/context"
 import { JsonBuilder, url_decode } from "arca-web/json"
 import { concat_files } from "arca-web/mime"
 import { jstr, sign_presign, upsert_object_kv, verify_auth_json } from "./db"
+
+fn safe_part_token(s: string) -> bool {
+    len(s) > 0 && !contains(s, "..") && !contains(s, "/") && !contains(s, "\\")
+}
 
 fn find_latest_object_id(db: Database, bid: string, key: string) -> string ! string {
     let st = db.prepare("SELECT id FROM objects WHERE bucket_id = ? AND key = ? AND is_latest = 1 LIMIT 1")?
@@ -85,6 +89,8 @@ fn handle_multipart_post(db: Database, ctx: Context, bid: string, bname: string,
         return ctx.reply_json(200, "{\"uploadId\":" + jstr(new_up) + "}")
     }
 
+    if !safe_part_token(up_id) { return ctx.reply_err(400, "Invalid uploadId") }
+
     let pst = db.prepare("SELECT part_number FROM upload_parts WHERE upload_id = ? ORDER BY part_number ASC")?
     pst.bind_str(1, up_id)
     let mut paths = ""
@@ -124,7 +130,11 @@ fn handle_object_put(db: Database, ctx: Context, bid: string, bname: string, bve
     let up_id = ctx.query("uploadId")
     let pnum_str = ctx.query("partNumber")
     if up_id != "" && pnum_str != "" {
-        let ppath = storage_dir + "/multipart/" + up_id + "/" + pnum_str
+        let pnum_i = parse_int(pnum_str)
+        if !safe_part_token(up_id) || !safe_part_token(pnum_str) || pnum_i <= 0 {
+            return ctx.reply_err(400, "Invalid multipart uploadId or partNumber")
+        }
+        let ppath = storage_dir + "/multipart/" + up_id + "/" + to_string(pnum_i)
         let psz = ctx.save_body(ppath)
         let petag = sha256_file_hex(ppath)
         let pst = db.prepare("INSERT INTO upload_parts (upload_id, part_number, etag, size, hash) VALUES (?, ?, ?, ?, ?) ON CONFLICT(upload_id, part_number) DO UPDATE SET etag=excluded.etag, size=excluded.size")?
@@ -177,7 +187,7 @@ fn handle_object_get(db: Database, ctx: Context, bid: string, bname: string, bvi
             if exp == "" || sig == "" { return ctx.reply_err(403, "Invalid presigned URL") }
             let exp_ms = parse_i64(exp)
             if exp_ms < unix_ms() { return ctx.reply_err(403, "Presigned URL expired") }
-            if sig != sign_presign(bname, key, exp_ms) {
+            if !constant_time_eq(sig, sign_presign(bname, key, exp_ms)) {
                 return ctx.reply_err(403, "Invalid presigned signature")
             }
         }

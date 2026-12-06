@@ -1,8 +1,8 @@
 // ArcaKV: Mini Redis-Compatible RESP Server in 100% Pure Arca.
 
 import { get as env_get } from "std/env"
-import { TcpListener, close as net_close, recv } from "std/net"
-import { parse_int } from "std/string"
+import { TcpListener, close as net_close, recv, send } from "std/net"
+import { len, parse_int } from "std/string"
 import { CliApp } from "arca-cli-kit"
 import { process_resp_buffer } from "./resp"
 import { KvStore } from "./store"
@@ -18,6 +18,10 @@ fn serve_client(fd: i32, store: KvStore) {
     loop {
         let chunk = recv(fd)
         if chunk == "" { break }
+        if len(buf) + len(chunk) > 1048576 {
+            let _ = send(fd, "-ERR request too large\r\n")
+            break
+        }
         buf += chunk
         let res = process_resp_buffer(fd, buf, store)
         buf = res.rest
