@@ -53,6 +53,25 @@ fn inc_one(x: i32) -> i32 {
     x + 1
 }
 
+struct Box<T> {
+    val: T
+}
+
+extend Box<T> {
+    fn get(self) -> T {
+        self.val
+    }
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B
+}
+
+fn identity<T>(x: T) -> T {
+    x
+}
+
 fn main() -> i32 ! string {
     let q = calc_ratio(100, 5)?
     let _err = calc_ratio(100, 0)
@@ -67,7 +86,10 @@ fn main() -> i32 ! string {
     println(acc)
     let code = eval_code(EvalStatus.Err(42))
     let bumped = apply_twice(code, inc_one)
-    println(`{"code":${code},"bumped":${bumped},"ok":${code == 42}}`)
+    let bx = Box<i64> { val: 21 }
+    let nested = Box<Box<i64>> { val: Box<i64> { val: bx.get() * 2 } }
+    let pr = Pair<i64, string> { first: nested.val.get(), second: identity<string>("gen-ok") }
+    println(`{"code":${code},"bumped":${bumped},"ok":${code == 42},"gen":${pr.first},"tag":"${pr.second}"}`)
     let h = FnvHasher { seed: 2166136261 }
     println(h.tag())
     println(fib(10))
