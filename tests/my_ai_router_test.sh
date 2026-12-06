@@ -74,7 +74,10 @@ echo "$SSE_OUT" | grep -q 'Hello'
 echo "$SSE_OUT" | grep -q '\[DONE\]'
 
 curl -sf "$BASE/api/usage/stats" | grep -q '"totalRequests":2'
+curl -sf "$BASE/api/usage/charts" | grep -q '"requests":2'
 curl -sf "$BASE/api/traces" | grep -q '"fallbackCount":1'
+curl -sf -X POST "$BASE/api/provider-nodes" -d '{"type":"openai","name":"node-1"}' | grep -q 'created'
+curl -sf -X POST "$BASE/api/config/import" -d '{"imported":true}' | grep -q 'imported'
 WAL_MODE=$(sqlite3 /tmp/rtr_e2e_data/myairouter.db "PRAGMA journal_mode;")
 test "$WAL_MODE" = "wal"
 echo "PASS: Full-feature MyAiRouter E2E test verified!"

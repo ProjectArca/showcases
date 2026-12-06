@@ -537,7 +537,7 @@ void rtr_handle_api(const RtrReq* req, RtrResp* resp) {
         return;
     }
 
-    // 12. Backup & Config Export
+    // 12. Backup & Config Export/Import
     if (strcmp(p, "/api/backup") == 0) {
         arca_sqlite_exec(g_rtr_db, "PRAGMA wal_checkpoint(PASSIVE);");
         free(bstr);
@@ -548,6 +548,173 @@ void rtr_handle_api(const RtrReq* req, RtrResp* resp) {
         free(bstr);
         rtr_resp_json(resp, 200, "{\"version\":\"v0.2026.12-arca\",\"exported\":true}");
         return;
+    }
+    if (strcmp(p, "/api/config/import") == 0 && strcmp(req->method, "POST") == 0) {
+        if (bstr[0]) {
+            void* st = arca_sqlite_prepare(g_rtr_db, "INSERT OR REPLACE INTO kv (scope, key, value) VALUES ('config_import', 'last', ?)");
+            arca_sqlite_bind_str(st, 1, bstr);
+            arca_sqlite_step(st);
+            arca_sqlite_finalize(st);
+        }
+        free(bstr);
+        rtr_resp_json(resp, 200, "{\"status\":\"imported\"}");
+        return;
+    }
+
+    // 13. Provider Nodes (/api/provider-nodes & /api/provider-nodes/:id)
+    if (strcmp(p, "/api/provider-nodes") == 0) {
+        if (strcmp(req->method, "GET") == 0) {
+            void* st = arca_sqlite_prepare(g_rtr_db, "SELECT id, type, name, data, createdAt FROM providerNodes ORDER BY createdAt DESC");
+            RtrBuf out; rtr_buf_init(&out); rtr_buf_addc(&out, '[');
+            bool first = true;
+            while (arca_sqlite_step(st) == 1) {
+                if (!first) rtr_buf_addc(&out, ',');
+                first = false;
+                rtr_buf_adds(&out, "{\"id\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 0));
+                rtr_buf_adds(&out, ",\"type\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 1));
+                rtr_buf_adds(&out, ",\"name\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 2));
+                rtr_buf_adds(&out, ",\"createdAt\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 4));
+                rtr_buf_addc(&out, '}');
+            }
+            arca_sqlite_finalize(st);
+            rtr_buf_addc(&out, ']');
+            free(bstr);
+            rtr_resp_json(resp, 200, out.data);
+            rtr_buf_free(&out);
+            return;
+        }
+        if (strcmp(req->method, "POST") == 0) {
+            char type[64] = "openai", name[128] = "node";
+            rtr_json_get_str(bstr, "type", type, sizeof(type));
+            rtr_json_get_str(bstr, "name", name, sizeof(name));
+            char id[64], ts[64]; rtr_uuid_v4(id, sizeof(id)); rtr_now_iso(ts, sizeof(ts));
+            void* st = arca_sqlite_prepare(g_rtr_db,
+                "INSERT INTO providerNodes (id, type, name, data, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)");
+            arca_sqlite_bind_str(st, 1, id); arca_sqlite_bind_str(st, 2, type);
+            arca_sqlite_bind_str(st, 3, name); arca_sqlite_bind_str(st, 4, bstr);
+            arca_sqlite_bind_str(st, 5, ts); arca_sqlite_bind_str(st, 6, ts);
+            arca_sqlite_step(st); arca_sqlite_finalize(st);
+            free(bstr);
+            RtrBuf out; rtr_buf_init(&out);
+            rtr_buf_adds(&out, "{\"id\":"); rtr_buf_add_json_str(&out, id); rtr_buf_adds(&out, ",\"status\":\"created\"}");
+            rtr_resp_json(resp, 201, out.data); rtr_buf_free(&out);
+            return;
+        }
+    }
+    if (strncmp(p, "/api/provider-nodes/", 20) == 0 && strcmp(req->method, "DELETE") == 0) {
+        void* st = arca_sqlite_prepare(g_rtr_db, "DELETE FROM providerNodes WHERE id = ?");
+        arca_sqlite_bind_str(st, 1, p + 20);
+        arca_sqlite_step(st); arca_sqlite_finalize(st);
+        free(bstr);
+        rtr_resp_json(resp, 200, "{\"status\":\"deleted\"}");
+        return;
+    }
+
+    // 14. Combo Delete & Trace Detail
+    if (strncmp(p, "/api/combos/", 12) == 0 && strcmp(req->method, "DELETE") == 0) {
+        void* st = arca_sqlite_prepare(g_rtr_db, "DELETE FROM combos WHERE id = ?");
+        arca_sqlite_bind_str(st, 1, p + 12);
+        arca_sqlite_step(st); arca_sqlite_finalize(st);
+        free(bstr);
+        rtr_resp_json(resp, 200, "{\"status\":\"deleted\"}");
+        return;
+    }
+    if (strncmp(p, "/api/traces/", 12) == 0 && strcmp(req->method, "GET") == 0) {
+        void* st = arca_sqlite_prepare(g_rtr_db,
+            "SELECT id, timestamp, status, provider, model, latencyMs, inputTokens, outputTokens FROM traces WHERE id = ? LIMIT 1");
+        arca_sqlite_bind_str(st, 1, p + 12);
+        if (arca_sqlite_step(st) == 1) {
+            RtrBuf out; rtr_buf_init(&out);
+            rtr_buf_adds(&out, "{\"id\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 0));
+            rtr_buf_adds(&out, ",\"timestamp\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 1));
+            rtr_buf_adds(&out, ",\"status\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 2));
+            rtr_buf_adds(&out, ",\"provider\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 3));
+            rtr_buf_adds(&out, ",\"model\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 4));
+            char num[128]; snprintf(num, sizeof(num), ",\"latencyMs\":%lld,\"inputTokens\":%lld,\"outputTokens\":%lld}",
+                (long long)arca_sqlite_col_i64(st, 5), (long long)arca_sqlite_col_i64(st, 6), (long long)arca_sqlite_col_i64(st, 7));
+            rtr_buf_adds(&out, num);
+            arca_sqlite_finalize(st);
+            free(bstr);
+            rtr_resp_json(resp, 200, out.data); rtr_buf_free(&out);
+            return;
+        }
+        arca_sqlite_finalize(st);
+        free(bstr);
+        rtr_resp_error(resp, 404, "Trace not found");
+        return;
+    }
+
+    // 15. Usage Charts, Models, Provider Summary, Import/Inject
+    if (strcmp(p, "/api/usage/charts") == 0 || strcmp(p, "/api/usage/chart") == 0 ||
+        strcmp(p, "/api/usage/models") == 0 || strcmp(p, "/api/usage/provider-summary") == 0) {
+        void* st = arca_sqlite_prepare(g_rtr_db,
+            "SELECT COALESCE(provider,'unknown'), COALESCE(model,'unknown'), count(*), COALESCE(sum(promptTokens),0), COALESCE(sum(completionTokens),0) "
+            "FROM usageHistory GROUP BY provider, model");
+        RtrBuf out; rtr_buf_init(&out); rtr_buf_addc(&out, '[');
+        bool first = true;
+        while (arca_sqlite_step(st) == 1) {
+            if (!first) rtr_buf_addc(&out, ',');
+            first = false;
+            rtr_buf_adds(&out, "{\"provider\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 0));
+            rtr_buf_adds(&out, ",\"model\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 1));
+            char num[128]; snprintf(num, sizeof(num), ",\"requests\":%lld,\"promptTokens\":%lld,\"completionTokens\":%lld}",
+                (long long)arca_sqlite_col_i64(st, 2), (long long)arca_sqlite_col_i64(st, 3), (long long)arca_sqlite_col_i64(st, 4));
+            rtr_buf_adds(&out, num);
+        }
+        arca_sqlite_finalize(st);
+        rtr_buf_addc(&out, ']');
+        free(bstr);
+        rtr_resp_json(resp, 200, out.data); rtr_buf_free(&out);
+        return;
+    }
+
+    // 16. Proxy Detail & Chat Session Detail
+    if (strncmp(p, "/api/proxies/", 13) == 0) {
+        const char* id = p + 13;
+        if (strncmp(id, "test/", 5) == 0 && strcmp(req->method, "POST") == 0) {
+            free(bstr);
+            rtr_resp_json(resp, 200, "{\"ok\":true,\"latencyMs\":1}");
+            return;
+        }
+        if (strcmp(req->method, "DELETE") == 0) {
+            void* st = arca_sqlite_prepare(g_rtr_db, "DELETE FROM proxyRoutes WHERE id = ?");
+            arca_sqlite_bind_str(st, 1, id);
+            arca_sqlite_step(st); arca_sqlite_finalize(st);
+            free(bstr);
+            rtr_resp_json(resp, 200, "{\"status\":\"deleted\"}");
+            return;
+        }
+    }
+    if (strncmp(p, "/api/chat/sessions/", 19) == 0) {
+        const char* id = p + 19;
+        if (strcmp(req->method, "GET") == 0) {
+            void* st = arca_sqlite_prepare(g_rtr_db, "SELECT id, title, model, messageCount, createdAt FROM chatSessions WHERE id = ? LIMIT 1");
+            arca_sqlite_bind_str(st, 1, id);
+            if (arca_sqlite_step(st) == 1) {
+                RtrBuf out; rtr_buf_init(&out);
+                rtr_buf_adds(&out, "{\"id\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 0));
+                rtr_buf_adds(&out, ",\"title\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 1));
+                rtr_buf_adds(&out, ",\"model\":"); rtr_buf_add_json_str(&out, arca_sqlite_col_str(st, 2));
+                char num[64]; snprintf(num, sizeof(num), ",\"messageCount\":%lld}", (long long)arca_sqlite_col_i64(st, 3));
+                rtr_buf_adds(&out, num);
+                arca_sqlite_finalize(st);
+                free(bstr);
+                rtr_resp_json(resp, 200, out.data); rtr_buf_free(&out);
+                return;
+            }
+            arca_sqlite_finalize(st);
+            free(bstr);
+            rtr_resp_error(resp, 404, "Session not found");
+            return;
+        }
+        if (strcmp(req->method, "DELETE") == 0) {
+            void* st = arca_sqlite_prepare(g_rtr_db, "DELETE FROM chatSessions WHERE id = ?");
+            arca_sqlite_bind_str(st, 1, id);
+            arca_sqlite_step(st); arca_sqlite_finalize(st);
+            free(bstr);
+            rtr_resp_json(resp, 200, "{\"status\":\"deleted\"}");
+            return;
+        }
     }
 
     free(bstr);

@@ -42,13 +42,14 @@ static void b64url_encode(const uint8_t* in, size_t len, char* out, size_t out_s
     static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     size_t i = 0, j = 0;
     while (i < len && j + 5 < out_sz) {
+        size_t start_i = i;
         uint32_t a = i < len ? in[i++] : 0;
         uint32_t b = i < len ? in[i++] : 0;
         uint32_t c = i < len ? in[i++] : 0;
         uint32_t t = (a << 16) | (b << 8) | c;
         out[j++] = tbl[(t >> 18) & 0x3F];
         out[j++] = tbl[(t >> 12) & 0x3F];
-        size_t rem = len - (i - 3);
+        size_t rem = len - start_i;
         if (rem > 1) out[j++] = tbl[(t >> 6) & 0x3F];
         if (rem > 2) out[j++] = tbl[t & 0x3F];
     }
@@ -213,6 +214,10 @@ static int build_response(const char* raw_req, char* out_buf, size_t out_cap, bo
             body_len = (size_t)snprintf(body, sizeof(body),
                 "{\"success\":true,\"data\":[{\"id\":\"1\",\"name\":\"John Doe\",\"role\":\"admin\"},{\"id\":\"2\",\"name\":\"Jane Doe\",\"role\":\"user\"}]}");
         }
+    } else if (strcmp(url, "/api/echo") == 0 && strcmp(method, "POST") == 0) {
+        const char* bstart = strstr(raw_req, "\r\n\r\n");
+        const char* req_json = (bstart && bstart[4]) ? bstart + 4 : "{}";
+        body_len = (size_t)snprintf(body, sizeof(body), "{\"echo\":%s,\"receivedAt\":%lld}", req_json, (long long)time(NULL));
     } else if (strncmp(url, "/api/users/", 11) == 0) {
         const char* uid = url + 11;
         body_len = (size_t)snprintf(body, sizeof(body),
@@ -312,6 +317,21 @@ int32_t kilat_serve(int32_t port) {
                     continue;
                 }
                 req_buf[n] = '\0';
+                const char* hdr_end = strstr(req_buf, "\r\n\r\n");
+                if (hdr_end) {
+                    const char* clp = strcasestr(req_buf, "\r\nContent-Length:");
+                    if (clp) {
+                        size_t cl = (size_t)strtoull(clp + strlen("\r\nContent-Length:"), NULL, 10);
+                        size_t hlen = (size_t)((hdr_end + 4) - req_buf);
+                        while ((size_t)n < hlen + cl && (size_t)n < sizeof(req_buf) - 1) {
+                            ssize_t m = recv(fd, req_buf + n, sizeof(req_buf) - 1 - (size_t)n, 0);
+                            if (m > 0) n += m;
+                            else if (m < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                            else break;
+                        }
+                        req_buf[n] = '\0';
+                    }
+                }
                 bool keep_alive = (strcasestr(req_buf, "Connection: close") == NULL);
                 int rlen = build_response(req_buf, resp_buf, sizeof(resp_buf), keep_alive);
                 ssize_t s = send(fd, resp_buf, (size_t)rlen, 0);
