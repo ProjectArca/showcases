@@ -88,3 +88,6 @@ echo "=== 9. Running OrisVectorDB SIMD & persistence E2E test ==="
 run_with_timeout 60 "$ROOT_DIR/tests/oris_vector_db_test.sh"
 echo "=== 10. Running ForgeADE Native FrameArena & Canvas E2E test ==="
 run_with_timeout 45 "$ROOT_DIR/tests/forge_ade_test.sh"
+
+echo "=== 11. Running ArcaEdge Industrial IoT Gateway E2E test ==="
+run_with_timeout 45 "$ROOT_DIR/tests/run_edge_e2e.sh"

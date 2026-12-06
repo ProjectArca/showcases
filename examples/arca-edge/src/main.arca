@@ -1,0 +1,163 @@
+// ArcaEdge: Production Industrial Edge IoT Gateway (100% Pure Arca, zero FFI in app code).
+// Integrates Modbus TCP/RTU acquisition, SQLite WAL offline store-and-forward queue,
+// MQTT + CBOR/JSON telemetry upstream, arca-validate actuator API, and arca-web dashboard.
+
+import { exists as file_exists } from "std/fs"
+import { get as env_get, load_dotenv, set as env_set } from "std/env"
+import { parse_int, to_string } from "std/string"
+import { now_ms, unix_ms } from "std/time"
+import { CliApp } from "arca-cli-kit"
+import { MqttClient } from "arca-mqtt"
+import { App } from "arca-web"
+import { Context } from "arca-web/context"
+import { JsonBuilder } from "arca-web/json"
+import { init_schema, read_health_json, read_telemetry_json, update_status } from "./db"
+import {
+    EdgeConfig, flush_mqtt_queue, parse_broker_host, parse_broker_port,
+    poll_and_buffer, write_actuator_coil
+} from "./gateway"
+
+fn env_or(name: string, fallback: string) -> string {
+    let v = env_get(name)
+    if v != "" { return v }
+    fallback
+}
+
+fn handle_dashboard(ctx: Context) -> i32 {
+    let dev = env_or("ARCA_EDGE_DEVICE_ID", "edge-01")
+    ctx.reply_html(
+        200,
+        `<!DOCTYPE html><html><head><title>ArcaEdge Gateway</title></head><body><h1>ArcaEdge Industrial IoT Gateway (${dev})</h1><ul><li><a href="/health">/health</a></li><li><a href="/api/telemetry">/api/telemetry</a></li></ul></body></html>`,
+    )
+}
+
+fn handle_health(ctx: Context) -> i32 {
+    let db_path = env_or("ARCA_EDGE_DB", "./edge.db")
+    let res = read_health_json(db_path)
+    if res.is_err {
+        return ctx.reply_json(500, `{"status":"error","error":"${res.err}"}`)
+    }
+    ctx.reply_json(200, res.ok)
+}
+
+fn handle_telemetry(ctx: Context) -> i32 {
+    let db_path = env_or("ARCA_EDGE_DB", "./edge.db")
+    let res = read_telemetry_json(db_path)
+    if res.is_err {
+        return ctx.reply_json(500, `{"error":"${res.err}"}`)
+    }
+    ctx.reply_json(200, res.ok)
+}
+
+fn handle_actuator_coil(ctx: Context) -> i32 {
+    let host = env_or("ARCA_EDGE_MODBUS_HOST", "127.0.0.1")
+    let port = parse_int(env_or("ARCA_EDGE_MODBUS_PORT", "1502"))
+    let res = write_actuator_coil(host, port, ctx.body())
+    if res.is_err {
+        let jb = JsonBuilder.begin()
+        jb.flag("ok", false)
+        jb.str("error", res.err)
+        return ctx.reply_json(400, jb.build())
+    }
+    ctx.reply_json(200, res.ok)
+}
+
+fn load_config() -> EdgeConfig ! string {
+    if file_exists(".env") {
+        let _dotenv = load_dotenv(".env")
+    }
+    let cli = CliApp.new("arca-edge", "0.2027.1", "Industrial Edge IoT Gateway")
+    defer cli.free()
+    cli.flag_i32("port", "p", false, parse_int(env_or("PORT", "8085")), "Local HTTP dashboard/API port")
+    cli.flag_str("db", "d", false, env_or("EDGE_DB", "./arca_edge.db"), "SQLite WAL store-and-forward path")
+    cli.flag_str("modbus-host", "", false, env_or("MODBUS_HOST", "127.0.0.1"), "Modbus TCP slave host")
+    cli.flag_i32("modbus-port", "", false, parse_int(env_or("MODBUS_PORT", "1502")), "Modbus TCP slave port")
+    cli.flag_str("mqtt-broker", "m", false, env_or("MQTT_BROKER", "127.0.0.1:1883"), "MQTT broker host[:port]")
+    cli.flag_i32("mqtt-port", "", false, parse_int(env_or("MQTT_PORT", "1883")), "MQTT broker port")
+    cli.flag_i32("poll-ms", "", false, parse_int(env_or("POLL_MS", "500")), "Sensor polling interval (ms)")
+    cli.flag_str("format", "f", false, env_or("EDGE_FORMAT", "json"), "Telemetry format: json or cbor")
+    cli.flag_str("device-id", "", false, env_or("DEVICE_ID", "edge-gw-01"), "Edge gateway device id")
+    cli.flag_str("serial", "", false, env_or("SERIAL_PORT", ""), "Optional Modbus RTU serial device")
+
+    if !cli.parse_os()? {
+        return EdgeConfig {
+            http_port: 0, db_path: "", modbus_host: "", modbus_port: 0,
+            mqtt_host: "", mqtt_port: 0, poll_ms: 0, format: "json",
+            device_id: "", serial_port: "",
+        }
+    }
+
+    let raw_broker = cli.get_str("mqtt-broker")
+    let mq_host = parse_broker_host(raw_broker)
+    let mq_port = parse_broker_port(raw_broker, cli.get_i32("mqtt-port"))
+    let fmt = cli.get_str("format")
+    if fmt != "json" && fmt != "cbor" {
+        return fail(`unsupported --format '${fmt}' (expected json or cbor)`)
+    }
+
+    EdgeConfig {
+        http_port: cli.get_i32("port"),
+        db_path: cli.get_str("db"),
+        modbus_host: cli.get_str("modbus-host"),
+        modbus_port: cli.get_i32("modbus-port"),
+        mqtt_host: mq_host,
+        mqtt_port: mq_port,
+        poll_ms: cli.get_i32("poll-ms"),
+        format: fmt,
+        device_id: cli.get_str("device-id"),
+        serial_port: cli.get_str("serial"),
+    }
+}
+
+fn main() -> i32 ! string {
+    let cfg = load_config()?
+    if cfg.http_port == 0 { return 0 }
+
+    let _e1 = env_set("ARCA_EDGE_DB", cfg.db_path)
+    let _e2 = env_set("ARCA_EDGE_MODBUS_HOST", cfg.modbus_host)
+    let _e3 = env_set("ARCA_EDGE_MODBUS_PORT", to_string(cfg.modbus_port))
+    let _e4 = env_set("ARCA_EDGE_DEVICE_ID", cfg.device_id)
+
+    let db = init_schema(cfg.db_path, cfg.device_id, cfg.format)?
+    defer db.close()
+
+    let lwt_topic = `edge/${cfg.device_id}/status`
+    let mqtt = MqttClient.offline_with_lwt(
+        cfg.mqtt_host,
+        cfg.mqtt_port,
+        cfg.device_id,
+        lwt_topic,
+        "offline",
+        1,
+        true,
+    )
+    defer mqtt.close()
+
+    let app = App.bind(cfg.http_port)?
+    app.get_fn("/", handle_dashboard)
+    app.get_fn("/health", handle_health)
+    app.get_fn("/api/telemetry", handle_telemetry)
+    app.post_fn("/api/actuators/coil", handle_actuator_coil)
+
+    println(`ArcaEdge (${cfg.device_id}) listening on :${cfg.http_port} [format=${cfg.format}]`)
+
+    let mut last_poll = 0
+    let mut last_flush = 0
+    loop {
+        let now = now_ms()
+        if (now - last_poll) >= cfg.poll_ms {
+            let mb_ok = poll_and_buffer(db, cfg)
+            let mq_ok = flush_mqtt_queue(db, cfg, mqtt)
+            let ts = unix_ms()
+            if mq_ok { last_flush = ts }
+            let _us = update_status(db, mb_ok, mq_ok, ts, last_flush)
+            last_poll = now_ms()
+        }
+        let ctx = app.next_timeout(40)
+        if ctx.is_valid() {
+            let _rc = app.dispatch_fn(ctx)
+            ctx.finish_log(app.log)
+        }
+    }
+    0
+}

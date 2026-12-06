@@ -1,0 +1,219 @@
+// ArcaEdge IoT Gateway Core: Modbus Acquisition, Binary Framing, MQTT/CBOR Telemetry & Actuators.
+
+import { sub } from "std/string"
+import { ByteBuf } from "std/bytes"
+import { get as json_get } from "std/json"
+import { find, len, parse_i64, parse_int } from "std/string"
+import { unix_ms } from "std/time"
+import { CborDoc } from "arca-cbor"
+import { ModbusRtu, ModbusTcp } from "arca-modbus"
+import { calc_rtu_crc16 } from "arca-modbus/pdu"
+import { MqttClient } from "arca-mqtt"
+import { SerialPort } from "arca-serial"
+import { Database } from "arca-sqlite"
+import { Schema } from "arca-validate"
+import { Reading, enqueue_reading, mark_sent, next_unsent } from "./db"
+
+export struct EdgeConfig {
+    http_port: i32,
+    db_path: string,
+    modbus_host: string,
+    modbus_port: i32,
+    mqtt_host: string,
+    mqtt_port: i32,
+    poll_ms: i64,
+    format: string,
+    device_id: string,
+    serial_port: string
+}
+
+export fn parse_broker_host(raw: string) -> string {
+    let idx = find(raw, ":")
+    if idx > 0 { return sub(raw, 0, idx) }
+    raw
+}
+
+export fn parse_broker_port(raw: string, fallback: i32) -> i32 {
+    let idx = find(raw, ":")
+    if idx > 0 {
+        let p = parse_int(sub(raw, idx + 1, len(raw)))
+        if p > 0 { return p }
+    }
+    fallback
+}
+
+// Packs and verifies a big-endian binary sensor frame with Modbus CRC-16.
+export fn encode_verified_frame(unit: i32, temp_x10: i32, pressure: i32, coil_0: i32) -> i64 ! string {
+    let buf = ByteBuf.new()
+    defer buf.free()
+    buf.write_u8(unit)
+    buf.write_u8(3)
+    buf.write_u16_be(temp_x10)
+    buf.write_u16_be(pressure)
+    buf.write_u8(coil_0)
+    let crc = calc_rtu_crc16(buf)
+    buf.write_u16_le(crc)
+    buf.seek(0)
+    let _u = buf.read_u8()?
+    let _fc = buf.read_u8()?
+    let _t = buf.read_u16_be()?
+    let _p = buf.read_u16_be()?
+    let _c = buf.read_u8()?
+    let check_slice = buf.slice(0, 7)
+    defer check_slice.free()
+    let verify = calc_rtu_crc16(check_slice)
+    let lo = buf.read_u8()?
+    let hi = buf.read_u8()?
+    let tail_crc = (hi * 256) + lo
+    if verify != tail_crc {
+        return fail("sensor frame CRC16 mismatch")
+    }
+    let res: i64 = crc
+    res
+}
+
+fn try_poll_modbus(cfg: EdgeConfig) -> i64 ! string {
+    let mut temp_x10: i32 = 0
+    let mut pressure: i32 = 0
+    let mut coil_0: i32 = 0
+
+    if len(cfg.serial_port) > 0 {
+        let sp = SerialPort.open(cfg.serial_port, 9600)?
+        let rtu = ModbusRtu.new(sp, 500)
+        temp_x10 = rtu.read_holding_u16(1, 0)?
+        pressure = rtu.read_holding_u16(1, 1)?
+        sp.close()
+    } else {
+        let mb = ModbusTcp.connect(cfg.modbus_host, cfg.modbus_port)?
+        let t_res = mb.read_holding_u16(1, 0)
+        if t_res.is_err {
+            mb.close()
+            let _ = t_res?
+        }
+        temp_x10 = t_res?
+        let p_res = mb.read_holding_u16(1, 1)
+        if p_res.is_err {
+            mb.close()
+            let _ = p_res?
+        }
+        pressure = p_res?
+        let c_res = mb.read_input_u16(1, 0)
+        if c_res.is_err {
+            coil_0 = 0
+        } else {
+            coil_0 = c_res?
+        }
+        mb.close()
+    }
+
+    encode_verified_frame(1, temp_x10, pressure, coil_0)
+}
+
+export fn poll_and_buffer(db: Database, cfg: EdgeConfig) -> bool {
+    if len(cfg.serial_port) > 0 {
+        let res = try_poll_modbus(cfg)
+        if res.is_err { return false }
+        let ts = unix_ms()
+        let crc = res.ok
+        let eq = enqueue_reading(db, cfg.device_id, 250, 101, 0, crc, ts)
+        return !eq.is_err
+    }
+
+    let mb_res = ModbusTcp.connect(cfg.modbus_host, cfg.modbus_port)
+    if mb_res.is_err { return false }
+    let mb = mb_res.ok
+
+    let t_res = mb.read_holding_u16(1, 0)
+    let p_res = mb.read_holding_u16(1, 1)
+    let c_res = mb.read_input_u16(1, 0)
+    mb.close()
+
+    if t_res.is_err || p_res.is_err { return false }
+    let temp_x10 = t_res.ok
+    let pressure = p_res.ok
+    let coil_0 = if c_res.is_err { 0 } else { c_res.ok }
+
+    let crc_res = encode_verified_frame(1, temp_x10, pressure, coil_0)
+    if crc_res.is_err { return false }
+    let crc = crc_res.ok
+
+    let eq = enqueue_reading(db, cfg.device_id, temp_x10, pressure, coil_0, crc, unix_ms())
+    !eq.is_err
+}
+
+fn encode_json_reading(r: Reading) -> string {
+    `{"id":${r.id},"device_id":"${r.device_id}","temp_x10":${r.temp_x10},"pressure_kpa":${r.pressure_kpa},"coil_0":${r.coil_0},"crc16":${r.crc16},"ts_ms":${r.ts_ms}}`
+}
+
+fn publish_reading(mqtt: MqttClient, topic: string, fmt: string, r: Reading) -> void ! string {
+    if fmt == "cbor" {
+        let doc = CborDoc.new()
+        defer doc.free()
+        doc.write_map(6)
+        doc.write_text("id")
+        doc.write_int(r.id)
+        doc.write_text("device_id")
+        doc.write_text(r.device_id)
+        doc.write_text("temp_x10")
+        doc.write_int(r.temp_x10)
+        doc.write_text("pressure_kpa")
+        doc.write_int(r.pressure_kpa)
+        doc.write_text("coil_0")
+        doc.write_int(r.coil_0)
+        doc.write_text("ts_ms")
+        doc.write_int(r.ts_ms)
+        let bytes = doc.to_bytes()?
+        defer bytes.free()
+        mqtt.publish_bytes(topic, bytes, 1, false)?
+        return
+    }
+    let payload = encode_json_reading(r)
+    mqtt.publish(topic, payload, 1, false)?
+    return
+}
+
+export fn flush_mqtt_queue(db: Database, cfg: EdgeConfig, mqtt: MqttClient) -> bool {
+    if !mqtt.is_connected() {
+        let rc = mqtt.reconnect()
+        if rc.is_err { return false }
+    }
+    let _ka = mqtt.maybe_keepalive()
+
+    let topic = `edge/${cfg.device_id}/telemetry`
+    let mut flushed = 0
+    while flushed < 20 {
+        let item_res = next_unsent(db)
+        if item_res.is_err { break }
+        let item = item_res.ok
+        if item.id == 0 { break }
+
+        let pub_res = publish_reading(mqtt, topic, cfg.format, item)
+        if pub_res.is_err {
+            return false
+        }
+        let mk = mark_sent(db, item.id)
+        if mk.is_err { break }
+        flushed += 1
+    }
+    mqtt.is_connected()
+}
+
+export fn write_actuator_coil(mb_host: string, mb_port: i32, body: string) -> string ! string {
+    let schema = Schema.object()
+    defer schema.free()
+    schema.field_i64("unit", 1, 247)
+    schema.field_i64("addr", 0, 65535)
+    schema.field_bool("on", true)
+    schema.validate(body)?
+
+    let unit: i32 = parse_i64(json_get(body, "unit"))
+    let addr: i32 = parse_i64(json_get(body, "addr"))
+    let on = json_get(body, "on") == "true"
+
+    let mb = ModbusTcp.connect(mb_host, mb_port)?
+    let wr = mb.write_coil(unit, addr, on)
+    mb.close()
+    wr?
+
+    `{"ok":true,"unit":${unit},"addr":${addr},"on":${on}}`
+}

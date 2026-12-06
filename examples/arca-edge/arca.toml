@@ -1,0 +1,15 @@
+[package]
+name = "arca-edge"
+version = "0.2027.1"
+arca = "0.2026.13"
+edition = "2026"
+
+[dependencies]
+arca-web = { path = "../../../libs/arca-web" }
+arca-sqlite = { path = "../../../libs/arca-sqlite" }
+arca-cli-kit = { path = "../../../libs/arca-cli-kit" }
+arca-modbus = { path = "../../../libs/arca-modbus" }
+arca-mqtt = { path = "../../../libs/arca-mqtt" }
+arca-cbor = { path = "../../../libs/arca-cbor" }
+arca-validate = { path = "../../../libs/arca-validate" }
+arca-serial = { path = "../../../libs/arca-serial" }
