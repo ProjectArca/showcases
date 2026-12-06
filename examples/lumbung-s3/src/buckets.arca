@@ -1,0 +1,345 @@
+// LumbungS3: Bucket, Access Key, CORS, Share, Lifecycle & Metrics handlers.
+
+import { get as json_get } from "std/json"
+import { contains, ends_with, len, parse_i64, slice, split, starts_with } from "std/string"
+import { random_hex, uuid_v4 } from "arca-crypto"
+import { Database } from "arca-sqlite"
+import { QueryBuilder } from "arca-sqlite/query"
+import { Transaction } from "arca-sqlite/tx"
+import { Context } from "arca-web/context"
+import { JsonBuilder } from "arca-web/json"
+import { verify_auth_json } from "./db"
+
+export fn handle_buckets(db: Database, ctx: Context, ujson: string) -> i32 ! string {
+    let sub_p = slice(ctx.path(), 12)
+    let uid = json_get(ujson, "userId")
+    let method = ctx.method()
+    let body = ctx.body()
+
+    if method == "GET" && (sub_p == "" || sub_p == "/") {
+        let st = if uid == "" {
+            db.prepare("SELECT id, name, visibility, versioning FROM buckets ORDER BY created_at DESC")?
+        } else {
+            let s = db.prepare("SELECT id, name, visibility, versioning FROM buckets WHERE user_id = ? ORDER BY created_at DESC")?
+            s.bind_str(1, uid)
+            s
+        }
+        let mut out = "["
+        let mut first = true
+        while st.next_row() {
+            let r = st.row()
+            if !first { out = out + "," }
+            first = false
+            let jb = JsonBuilder.begin()
+            jb.str("id", r.get_str(0))
+            jb.str("name", r.get_str(1))
+            jb.str("visibility", r.get_str(2))
+            jb.str("versioning", r.get_str(3))
+            out = out + jb.build()
+        }
+        st.finalize()
+        return ctx.reply_json(200, out + "]")
+    }
+
+    if method == "POST" && (sub_p == "" || sub_p == "/") {
+        let name = json_get(body, "name")
+        if name == "" { return ctx.reply_err(400, "Name is required") }
+        let mut vis = json_get(body, "visibility")
+        if vis != "public" { vis = "private" }
+        let mut ver = json_get(body, "versioning")
+        if ver != "enabled" && ver != "suspended" { ver = "disabled" }
+
+        let chk = db.prepare("SELECT id FROM buckets WHERE name = ? LIMIT 1")?
+        chk.bind_str(1, name)
+        let dup = chk.next_row()
+        chk.finalize()
+        if dup { return ctx.reply_err(409, "Bucket name already exists") }
+
+        let id = uuid_v4()
+        let qb = QueryBuilder.insert("buckets")
+        defer qb.free()
+        qb.set_str("id", id)
+        qb.set_str("name", name)
+        qb.set_str("user_id", uid)
+        qb.set_str("visibility", vis)
+        qb.set_str("versioning", ver)
+        qb.exec(db)?
+
+        let jb = JsonBuilder.begin()
+        jb.str("id", id)
+        jb.str("name", name)
+        jb.str("visibility", vis)
+        jb.str("versioning", ver)
+        jb.str("status", "created")
+        return ctx.reply_json(200, jb.build())
+    }
+
+    if starts_with(sub_p, "/") {
+        let rest = slice(sub_p, 1)
+        let bid = split(rest, "/", 0)
+        if method == "DELETE" && !contains(rest, "/") {
+            let qb = QueryBuilder.delete("buckets")
+            defer qb.free()
+            qb.where_eq("id", bid)
+            qb.exec(db)?
+            return ctx.reply_json(200, "{\"status\":\"deleted\"}")
+        }
+        if method == "PATCH" && ends_with(rest, "/visibility") {
+            let qb = QueryBuilder.update("buckets")
+            defer qb.free()
+            qb.set_str("visibility", json_get(body, "visibility"))
+            qb.where_eq("id", bid)
+            qb.exec(db)?
+            return ctx.reply_json(200, "{\"status\":\"updated\"}")
+        }
+        if method == "PATCH" && ends_with(rest, "/versioning") {
+            let qb = QueryBuilder.update("buckets")
+            defer qb.free()
+            qb.set_str("versioning", json_get(body, "versioning"))
+            qb.where_eq("id", bid)
+            qb.exec(db)?
+            return ctx.reply_json(200, "{\"status\":\"updated\"}")
+        }
+    }
+    ctx.reply_err(404, "Bucket route not found")
+}
+
+export fn handle_keys(db: Database, ctx: Context, ujson: string) -> i32 ! string {
+    let sub_p = slice(ctx.path(), 9)
+    let uid = json_get(ujson, "userId")
+    let method = ctx.method()
+    let body = ctx.body()
+
+    if starts_with(sub_p, "/cors") {
+        let csub = slice(sub_p, 5)
+        if method == "POST" {
+            let st = db.prepare("INSERT INTO cors_rules (id, bucket_id, allowed_origins, allowed_methods) VALUES (?, ?, ?, ?) ON CONFLICT(bucket_id) DO UPDATE SET allowed_origins=excluded.allowed_origins, allowed_methods=excluded.allowed_methods")?
+            st.bind_str(1, uuid_v4())
+            st.bind_str(2, json_get(body, "bucketId"))
+            st.bind_str(3, json_get(body, "allowedOrigins"))
+            st.bind_str(4, json_get(body, "allowedMethods"))
+            st.exec()?
+            return ctx.reply_json(200, "{\"status\":\"saved\"}")
+        }
+        if method == "GET" && starts_with(csub, "/bucket/") {
+            let st = db.prepare("SELECT id, allowed_origins, allowed_methods FROM cors_rules WHERE bucket_id = ? LIMIT 1")?
+            st.bind_str(1, slice(csub, 8))
+            if st.next_row() {
+                let r = st.row()
+                let jb = JsonBuilder.begin()
+                jb.str("id", r.get_str(0))
+                jb.str("allowedOrigins", r.get_str(1))
+                jb.str("allowedMethods", r.get_str(2))
+                st.finalize()
+                return ctx.reply_json(200, jb.build())
+            }
+            st.finalize()
+            return ctx.reply_json(200, "null")
+        }
+        return ctx.reply_json(200, "[]")
+    }
+
+    if method == "GET" {
+        let st = db.prepare("SELECT id, access_key, status FROM access_keys ORDER BY created_at DESC")?
+        let mut out = "["
+        let mut first = true
+        while st.next_row() {
+            let r = st.row()
+            if !first { out = out + "," }
+            first = false
+            let jb = JsonBuilder.begin()
+            jb.str("id", r.get_str(0))
+            jb.str("accessKey", r.get_str(1))
+            jb.str("status", r.get_str(2))
+            out = out + jb.build()
+        }
+        st.finalize()
+        return ctx.reply_json(200, out + "]")
+    }
+    if method == "POST" {
+        let id = uuid_v4()
+        let ak = "LBG" + random_hex(8)
+        let sk = random_hex(32)
+        let qb = QueryBuilder.insert("access_keys")
+        defer qb.free()
+        qb.set_str("id", id)
+        qb.set_str("user_id", uid)
+        qb.set_str("access_key", ak)
+        qb.set_str("secret_key", sk)
+        qb.set_str("status", "active")
+        qb.exec(db)?
+
+        let jb = JsonBuilder.begin()
+        jb.str("id", id)
+        jb.str("accessKey", ak)
+        jb.str("secretKey", sk)
+        jb.str("status", "active")
+        return ctx.reply_json(200, jb.build())
+    }
+    if method == "DELETE" && starts_with(sub_p, "/") {
+        let qb = QueryBuilder.delete("access_keys")
+        defer qb.free()
+        qb.where_eq("id", slice(sub_p, 1))
+        qb.exec(db)?
+        return ctx.reply_json(200, "{\"status\":\"deleted\"}")
+    }
+    ctx.reply_err(404, "Key route not found")
+}
+
+export fn handle_shares(db: Database, ctx: Context) -> i32 ! string {
+    let sub_p = slice(ctx.path(), 11)
+    let method = ctx.method()
+    if method == "GET" && starts_with(sub_p, "/public/") {
+        let sid = slice(sub_p, 8)
+        let st = db.prepare("SELECT s.id, s.bucket_name, s.key, o.size FROM shares s INNER JOIN objects o ON s.object_id = o.id WHERE s.id = ? LIMIT 1")?
+        st.bind_str(1, sid)
+        if !st.next_row() {
+            st.finalize()
+            return ctx.reply_err(404, "Share not found")
+        }
+        let r = st.row()
+        let jb = JsonBuilder.begin()
+        jb.str("id", sid)
+        jb.str("bucketName", r.get_str(1))
+        jb.str("key", r.get_str(2))
+        jb.num("size", r.get_i64(3))
+        st.finalize()
+        return ctx.reply_json(200, jb.build())
+    }
+    if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+    if method == "POST" {
+        let body = ctx.body()
+        let bname = json_get(body, "bucketName")
+        let key = json_get(body, "key")
+        let st = db.prepare("SELECT o.id FROM objects o INNER JOIN buckets b ON o.bucket_id = b.id WHERE b.name = ? AND o.key = ? AND o.is_latest = 1 LIMIT 1")?
+        st.bind_str(1, bname)
+        st.bind_str(2, key)
+        if !st.next_row() {
+            st.finalize()
+            return ctx.reply_err(404, "Object not found")
+        }
+        let oid = st.row().get_str(0)
+        st.finalize()
+        let sid = uuid_v4()
+        let qb = QueryBuilder.insert("shares")
+        defer qb.free()
+        qb.set_str("id", sid)
+        qb.set_str("object_id", oid)
+        qb.set_str("bucket_name", bname)
+        qb.set_str("key", key)
+        qb.exec(db)?
+        return ctx.reply_json(200, "{\"id\":\"" + sid + "\",\"status\":\"created\"}")
+    }
+    if method == "DELETE" && starts_with(sub_p, "/") {
+        let qb = QueryBuilder.delete("shares")
+        defer qb.free()
+        qb.where_eq("id", slice(sub_p, 1))
+        qb.exec(db)?
+        return ctx.reply_json(200, "{\"status\":\"revoked\"}")
+    }
+    ctx.reply_json(200, "[]")
+}
+
+export fn handle_lifecycle(db: Database, ctx: Context) -> i32 ! string {
+    if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+    let sub_p = slice(ctx.path(), 14)
+    let method = ctx.method()
+    if method == "POST" && sub_p == "/evaluate" {
+        let tx = Transaction.begin(db)?
+        defer tx.auto_rollback()
+        let rst = db.prepare("SELECT bucket_id, prefix, COALESCE(expiration_days,0), COALESCE(noncurrent_expiration_days,0) FROM lifecycle_rules WHERE status = 'enabled'")?
+        let mut actions: i64 = 0
+        while rst.next_row() {
+            let row = rst.row()
+            let bid = row.get_str(0)
+            let pref = row.get_str(1)
+            let exp_d = row.get_i64(2)
+            let nc_d = row.get_i64(3)
+            if exp_d >= 0 {
+                let dst = db.prepare("DELETE FROM objects WHERE bucket_id = ? AND key LIKE (? || '%') AND (julianday('now') - julianday(created_at)) >= ?")?
+                dst.bind_str(1, bid)
+                dst.bind_str(2, pref)
+                dst.bind_i64(3, exp_d)
+                dst.exec()?
+                actions = actions + db.changes()
+            }
+            if nc_d > 0 {
+                let nst = db.prepare("DELETE FROM objects WHERE bucket_id = ? AND is_latest = 0 AND key LIKE (? || '%') AND (julianday('now') - julianday(created_at)) >= ?")?
+                nst.bind_str(1, bid)
+                nst.bind_str(2, pref)
+                nst.bind_i64(3, nc_d)
+                nst.exec()?
+                actions = actions + db.changes()
+            }
+        }
+        rst.finalize()
+        tx.commit()?
+        let jb = JsonBuilder.begin()
+        jb.str("status", "evaluated")
+        jb.num("actions", actions)
+        return ctx.reply_json(200, jb.build())
+    }
+    if method == "POST" && starts_with(sub_p, "/") {
+        let bid = slice(sub_p, 1)
+        let body = ctx.body()
+        let rid = uuid_v4()
+        let exp_s = json_get(body, "expirationDays")
+        let exp_days = if exp_s != "" { parse_i64(exp_s) } else { 0 }
+        let nc_s = json_get(body, "noncurrentExpirationDays")
+        let nc_days = if nc_s != "" { parse_i64(nc_s) } else { 0 }
+        let st = db.prepare("INSERT INTO lifecycle_rules (id, bucket_id, name, prefix, status, expiration_days, noncurrent_expiration_days) VALUES (?, ?, ?, ?, 'enabled', ?, ?)")?
+        st.bind_str(1, rid)
+        st.bind_str(2, bid)
+        st.bind_str(3, json_get(body, "name"))
+        st.bind_str(4, json_get(body, "prefix"))
+        st.bind_i64(5, exp_days)
+        st.bind_i64(6, nc_days)
+        st.exec()?
+        return ctx.reply_json(200, "{\"id\":\"" + rid + "\",\"status\":\"created\"}")
+    }
+    if method == "GET" && starts_with(sub_p, "/") {
+        let st = db.prepare("SELECT id, name, prefix, status, COALESCE(expiration_days,0) FROM lifecycle_rules WHERE bucket_id = ?")?
+        st.bind_str(1, slice(sub_p, 1))
+        let mut out = "["
+        let mut first = true
+        while st.next_row() {
+            let r = st.row()
+            if !first { out = out + "," }
+            first = false
+            let jb = JsonBuilder.begin()
+            jb.str("id", r.get_str(0))
+            jb.str("name", r.get_str(1))
+            jb.str("prefix", r.get_str(2))
+            jb.str("status", r.get_str(3))
+            jb.num("expirationDays", r.get_i64(4))
+            out = out + jb.build()
+        }
+        st.finalize()
+        return ctx.reply_json(200, out + "]")
+    }
+    ctx.reply_json(200, "[]")
+}
+
+export fn handle_metrics(db: Database, ctx: Context) -> i32 ! string {
+    if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+    let bst = db.prepare("SELECT count(*) FROM buckets")?
+    let mut bcnt: i64 = 0
+    if bst.next_row() { bcnt = bst.row().get_i64(0) }
+    bst.finalize()
+
+    let ost = db.prepare("SELECT count(*), COALESCE(sum(size),0) FROM objects")?
+    let mut ocnt: i64 = 0
+    let mut obytes: i64 = 0
+    if ost.next_row() {
+        let r = ost.row()
+        ocnt = r.get_i64(0)
+        obytes = r.get_i64(1)
+    }
+    ost.finalize()
+
+    let jb = JsonBuilder.begin()
+    jb.num("bucketCount", bcnt)
+    jb.num("objectCount", ocnt)
+    jb.num("totalBytes", obytes)
+    ctx.reply_json(200, jb.build())
+}

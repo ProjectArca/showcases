@@ -1,0 +1,188 @@
+// ArcaKV: RESP2 wire protocol parser & command executor.
+
+import { StringMap } from "std/collections"
+import { send } from "std/net"
+import { find_from, len, parse_i64, starts_with, sub, to_string, trim, upper } from "std/string"
+import { KvStore } from "./store"
+
+fn resp_bulk(val: string) -> string {
+    "$" + to_string(len(val)) + "\r\n" + val + "\r\n"
+}
+
+fn resp_null() -> string {
+    "$-1\r\n"
+}
+
+fn resp_int(n: i64) -> string {
+    ":" + to_string(n) + "\r\n"
+}
+
+fn parse_resp_array(buf: string, args: StringMap) -> i64 {
+    let blen = len(buf)
+    let first_nl = find_from(buf, "\r\n", 0)
+    if first_nl < 0 { return 0 }
+    let argc = parse_i64(sub(buf, 1, first_nl))
+    if argc <= 0 { return first_nl + 2 }
+    let mut cur = first_nl + 2
+    let mut i: i64 = 0
+    while i < argc {
+        if cur >= blen { return 0 }
+        if sub(buf, cur, cur + 1) != "$" { return -1 }
+        let hdr_nl = find_from(buf, "\r\n", cur)
+        if hdr_nl < 0 { return 0 }
+        let slen = parse_i64(sub(buf, cur + 1, hdr_nl))
+        if slen < 0 {
+            args.set(to_string(i), "")
+            cur = hdr_nl + 2
+        } else {
+            let data_start = hdr_nl + 2
+            if data_start + slen + 2 > blen { return 0 }
+            args.set(to_string(i), sub(buf, data_start, data_start + slen))
+            cur = data_start + slen + 2
+        }
+        i = i + 1
+    }
+    cur
+}
+
+fn parse_inline_line(line: string, args: StringMap) {
+    let s = trim(line)
+    let slen = len(s)
+    let mut pos: i64 = 0
+    let mut argc: i64 = 0
+    while pos < slen {
+        while pos < slen && (sub(s, pos, pos + 1) == " " || sub(s, pos, pos + 1) == "\t") {
+            pos = pos + 1
+        }
+        if pos >= slen { break }
+        let mut end = pos
+        while end < slen && sub(s, end, end + 1) != " " && sub(s, end, end + 1) != "\t" {
+            end = end + 1
+        }
+        args.set(to_string(argc), sub(s, pos, end))
+        argc = argc + 1
+        pos = end
+    }
+}
+
+fn execute_cmd(args: StringMap, store: KvStore) -> string {
+    let argc = args.len()
+    if argc == 0 { return "+OK\r\n" }
+    let cmd = upper(args.get("0"))
+
+    if cmd == "PING" {
+        if argc > 1 { return resp_bulk(args.get("1")) }
+        return "+PONG\r\n"
+    }
+    if cmd == "SET" {
+        if argc < 3 { return "-ERR wrong number of arguments for 'SET'\r\n" }
+        let key = args.get("1")
+        let val = args.get("2")
+        let mut ttl: i64 = 0
+        if argc >= 5 && upper(args.get("3")) == "EX" {
+            ttl = parse_i64(args.get("4"))
+        }
+        store.set_val(key, val, ttl)
+        return "+OK\r\n"
+    }
+    if cmd == "GET" {
+        if argc < 2 { return "-ERR wrong number of arguments for 'GET'\r\n" }
+        let key = args.get("1")
+        if !store.has_key(key) { return resp_null() }
+        return resp_bulk(store.get_val(key))
+    }
+    if cmd == "DEL" {
+        if argc < 2 { return "-ERR wrong number of arguments for 'DEL'\r\n" }
+        let mut count: i64 = 0
+        let mut i: i64 = 1
+        while i < argc {
+            count = count + store.del_key(args.get(to_string(i)))
+            i = i + 1
+        }
+        if count > 0 { store.save_snapshot() }
+        return resp_int(count)
+    }
+    if cmd == "INCR" {
+        if argc < 2 { return "-ERR wrong number of arguments for 'INCR'\r\n" }
+        return resp_int(store.incr_key(args.get("1")))
+    }
+    if cmd == "MGET" {
+        if argc < 2 { return "-ERR wrong number of arguments for 'MGET'\r\n" }
+        let mut out = "*" + to_string(argc - 1) + "\r\n"
+        let mut i: i64 = 1
+        while i < argc {
+            let k = args.get(to_string(i))
+            if store.has_key(k) {
+                out = out + resp_bulk(store.get_val(k))
+            } else {
+                out = out + resp_null()
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if cmd == "EXISTS" {
+        if argc < 2 { return "-ERR wrong number of arguments for 'EXISTS'\r\n" }
+        return resp_int(if store.has_key(args.get("1")) { 1 } else { 0 })
+    }
+    if cmd == "TTL" {
+        if argc < 2 { return "-ERR wrong number of arguments for 'TTL'\r\n" }
+        return resp_int(store.ttl_sec(args.get("1")))
+    }
+    if cmd == "SAVE" {
+        store.save_snapshot()
+        return "+OK\r\n"
+    }
+    if cmd == "DBSIZE" {
+        return resp_int(store.live_count())
+    }
+    if cmd == "QUIT" {
+        return "+OK\r\n"
+    }
+    "-ERR unknown command '" + cmd + "'\r\n"
+}
+
+export struct RespResult {
+    rest: string
+    should_close: bool
+}
+
+export fn process_resp_buffer(client_fd: i32, raw_buf: string, store: KvStore) -> RespResult {
+    let mut buf = raw_buf
+    let mut should_close = false
+    while len(buf) > 0 {
+        let args = StringMap.new()
+        let mut consumed: i64 = 0
+        if starts_with(buf, "*") {
+            consumed = parse_resp_array(buf, args)
+        } else {
+            let nl = find_from(buf, "\n", 0)
+            if nl < 0 {
+                args.free()
+                break
+            }
+            parse_inline_line(sub(buf, 0, nl), args)
+            consumed = nl + 1
+        }
+        if consumed == 0 {
+            args.free()
+            break
+        }
+        if consumed < 0 {
+            send(client_fd, "-ERR protocol error\r\n")
+            args.free()
+            should_close = true
+            buf = ""
+            break
+        }
+        if args.len() > 0 && upper(args.get("0")) == "QUIT" {
+            should_close = true
+        }
+        let reply = execute_cmd(args, store)
+        send(client_fd, reply)
+        args.free()
+        buf = sub(buf, consumed, len(buf))
+        if should_close { break }
+    }
+    RespResult { rest: buf, should_close: should_close }
+}

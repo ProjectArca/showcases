@@ -1,172 +1,151 @@
 // KilatJS Full-Feature Port in 100% Pure Arca (v0.2026.12)
-// Zero application-layer C: all routing, middleware, JWT auth, OpenAPI, and handlers are in Arca.
+// All routing, middleware, JWT auth, OpenAPI, and handlers run via typed Arca packages.
 
-extern fn arca_web_bind(port: i32) -> i64
-extern fn arca_web_next_request(srv: i64) -> i64
-extern fn arca_web_req_method(req: i64) -> string
-extern fn arca_web_req_path(req: i64) -> string
-extern fn arca_web_req_query(req: i64, key: string) -> string
-extern fn arca_web_req_header(req: i64, name: string) -> string
-extern fn arca_web_req_body(req: i64) -> string
-extern fn arca_web_reply(req: i64, status: i32, content_type: string, body: string) -> i32
-extern fn arca_web_reply_headers(req: i64, status: i32, content_type: string, extra_headers: string, body: string) -> i32
-extern fn arca_crypto_jwt_verify_hs256(token: string, secret: string) -> string
-extern fn arca_request_arena_reset()
+import { get as env_get } from "std/env"
+import { len, parse_int, slice, starts_with, to_string } from "std/string"
+import { now_ms, now_ns } from "std/time"
+import { jwt_verify_hs256 } from "arca-crypto"
+import { App } from "arca-web"
+import { Context } from "arca-web/context"
+import { JsonBuilder } from "arca-web/json"
+import { cors } from "arca-web/middleware"
 
-extern fn arca_strcmp(a: string, b: string) -> i32
-extern fn arca_starts_with(s: string, prefix: string) -> i32
-extern fn arca_strcat(a: string, b: string) -> string
-extern fn arca_str_slice(s: string, start: i32) -> string
-extern fn arca_str_len(s: string) -> i64
-extern fn arca_time_ns() -> i64
-extern fn arca_time_ms() -> i64
-extern fn arca_int_to_str(n: i64) -> string
-extern fn arca_parse_int(s: string) -> i32
-extern fn arca_env_get(name: string) -> string
-
-fn str_eq(a: string, b: string) -> bool {
-    return arca_strcmp(a, b) == 0;
+fn reply_timed(ctx: Context, status: i32, ct: string, body: string, t0: i64) -> i32 {
+    let dt_us = (now_ns() - t0) / 1000
+    let hdr = "X-Response-Time: " + to_string(dt_us) + "us\r\n"
+    ctx.reply_headers(status, ct, hdr, body)
 }
 
-fn reply_timed(req: i64, status: i32, ct: string, body: string, t0: i64) -> i32 {
-    let dt_us = (arca_time_ns() - t0) / 1000;
-    let hdr = arca_strcat("X-Response-Time: ", arca_strcat(arca_int_to_str(dt_us), "us\r\n"));
-    return arca_web_reply_headers(req, status, ct, hdr, body);
+fn handle_profile(ctx: Context, t0: i64) -> i32 {
+    let auth = ctx.header("Authorization")
+    if !starts_with(auth, "Bearer ") || len(auth) <= 7 {
+        return reply_timed(ctx, 401, "application/json", "{\"error\":\"Unauthorized: No token provided\"}", t0)
+    }
+    let token = slice(auth, 7)
+    let payload = jwt_verify_hs256(token, "my-super-secret")
+    if payload == "" {
+        return reply_timed(ctx, 401, "application/json", "{\"error\":\"Unauthorized: Invalid token\"}", t0)
+    }
+    reply_timed(ctx, 200, "application/json", "{\"message\":\"This is a protected profile\",\"user\":" + payload + "}", t0)
 }
 
-fn handle_profile(req: i64, t0: i64) -> i32 {
-    let auth: string = arca_web_req_header(req, "Authorization");
-    if arca_starts_with(auth, "Bearer ") == 0 {
-        return reply_timed(req, 401, "application/json", "{\"error\":\"Unauthorized: No token provided\"}", t0);
+fn dispatch_route(ctx: Context, rid: i64, start_sec: i64, t0: i64) -> i32 {
+    if rid == 1 {
+        return reply_timed(ctx, 200, "application/json", "{\"message\":\"Welcome to KilatJS Core API!\",\"status\":\"success\"}", t0)
     }
-    let token: string = arca_str_slice(auth, 7);
-    let payload: string = arca_crypto_jwt_verify_hs256(token, "my-super-secret");
-    if arca_str_len(payload) == 0 {
-        return reply_timed(req, 401, "application/json", "{\"error\":\"Unauthorized: Invalid token\"}", t0);
+    if rid == 2 {
+        return reply_timed(ctx, 200, "text/html; charset=utf-8",
+            "<!DOCTYPE html><html><head><title>About KilatJS Arca</title></head><body><h1>KilatJS on Arca Native</h1><p>100% Pure Arca kqueue HTTP/1.1 SSR &amp; API router.</p></body></html>", t0)
     }
-    let body = arca_strcat("{\"message\":\"This is a protected profile\",\"user\":", arca_strcat(payload, "}"));
-    return reply_timed(req, 200, "application/json", body, t0);
-}
-
-fn dispatch_api(req: i64, method: string, path: string, start_sec: i64, t0: i64) -> i32 {
-    if str_eq(path, "/api/hello") {
-        let qname: string = arca_web_req_query(req, "name");
-        let name: string = "Guest";
-        if arca_str_len(qname) > 0 { name = qname; }
-        let body = arca_strcat("{\"message\":\"Hello, ", arca_strcat(name, "!\",\"runtime\":\"arca\"}"));
-        reply_timed(req, 200, "application/json", body, t0);
-        return 1;
+    if rid == 3 {
+        return reply_timed(ctx, 200, "application/json",
+            "{\"openapi\":\"3.0.0\",\"info\":{\"title\":\"KilatJS Arca API\",\"version\":\"0.2026.12\"}}", t0)
     }
-    if str_eq(path, "/api/health") {
-        let now_s: i64 = arca_time_ms() / 1000;
-        let up: i64 = now_s - start_sec;
-        let body = arca_strcat("{\"status\":\"healthy\",\"uptime\":", arca_strcat(arca_int_to_str(up), ",\"version\":\"0.2026.12\",\"runtime\":\"arca-kqueue\"}"));
-        reply_timed(req, 200, "application/json", body, t0);
-        return 1;
+    if rid == 4 {
+        return reply_timed(ctx, 200, "text/html; charset=utf-8",
+            "<!DOCTYPE html><html><head><title>KilatJS Arca Docs</title></head><body><h1>KilatJS Arca OpenAPI 3.0</h1><p><a href=\"/openapi.json\">/openapi.json</a></p></body></html>", t0)
     }
-    if str_eq(path, "/api/profile") {
-        handle_profile(req, t0);
-        return 1;
+    if rid == 5 {
+        let qname = ctx.query("name")
+        let name = if qname != "" { qname } else { "Guest" }
+        let jb = JsonBuilder.begin()
+        jb.str("message", "Hello, " + name + "!")
+        jb.str("runtime", "arca")
+        return reply_timed(ctx, 200, "application/json", jb.build(), t0)
     }
-    if str_eq(path, "/api/users") {
-        if str_eq(method, "POST") {
-            reply_timed(req, 201, "application/json", "{\"success\":true,\"id\":\"3\",\"status\":\"created\"}", t0);
-            return 1;
-        }
-        reply_timed(req, 200, "application/json", "{\"success\":true,\"data\":[{\"id\":\"1\",\"name\":\"John Doe\",\"role\":\"admin\"}]}", t0);
-        return 1;
+    if rid == 6 {
+        let up = (now_ms() / 1000) - start_sec
+        let jb = JsonBuilder.begin()
+        jb.str("status", "healthy")
+        jb.num("uptime", up)
+        jb.str("version", "0.2026.12")
+        jb.str("runtime", "arca-kqueue")
+        return reply_timed(ctx, 200, "application/json", jb.build(), t0)
     }
-    if arca_starts_with(path, "/api/users/") != 0 {
-        let uid: string = arca_str_slice(path, 11);
-        let body = arca_strcat("{\"success\":true,\"data\":{\"id\":\"", arca_strcat(uid, arca_strcat("\",\"name\":\"User ", arca_strcat(uid, "\"}}"))));
-        reply_timed(req, 200, "application/json", body, t0);
-        return 1;
+    if rid == 7 { return handle_profile(ctx, t0) }
+    if rid == 8 {
+        return reply_timed(ctx, 200, "application/json", "{\"success\":true,\"data\":[{\"id\":\"1\",\"name\":\"John Doe\",\"role\":\"admin\"}]}", t0)
     }
-    if str_eq(path, "/api/posts") {
-        reply_timed(req, 200, "application/json", "{\"success\":true,\"data\":[{\"id\":\"1\",\"title\":\"KilatJS on Arca\"}]}", t0);
-        return 1;
+    if rid == 9 {
+        return reply_timed(ctx, 201, "application/json", "{\"success\":true,\"id\":\"3\",\"status\":\"created\"}", t0)
     }
-    if arca_starts_with(path, "/api/posts/") != 0 {
-        let pid: string = arca_str_slice(path, 11);
-        let body = arca_strcat("{\"success\":true,\"data\":{\"id\":\"", arca_strcat(pid, "\",\"status\":\"published\"}}"));
-        reply_timed(req, 200, "application/json", body, t0);
-        return 1;
+    if rid == 10 {
+        let uid = ctx.param("id")
+        return reply_timed(ctx, 200, "application/json", "{\"success\":true,\"data\":{\"id\":\"" + uid + "\",\"name\":\"User " + uid + "\"}}", t0)
     }
-    if str_eq(path, "/api/echo") {
-        if str_eq(method, "POST") {
-            let req_body: string = arca_web_req_body(req);
-            let payload: string = "{}";
-            if arca_str_len(req_body) > 0 { payload = req_body; }
-            let body = arca_strcat("{\"echo\":", arca_strcat(payload, "}"));
-            reply_timed(req, 200, "application/json", body, t0);
-            return 1;
-        }
+    if rid == 11 {
+        return reply_timed(ctx, 200, "application/json", "{\"success\":true,\"data\":[{\"id\":\"1\",\"title\":\"KilatJS on Arca\"}]}", t0)
     }
-    return 0;
-}
-
-fn dispatch(req: i64, start_sec: i64) -> i32 {
-    let t0 = arca_time_ns();
-    let method: string = arca_web_req_method(req);
-    let path: string = arca_web_req_path(req);
-
-    if str_eq(method, "OPTIONS") {
-        return reply_timed(req, 204, "text/plain", "", t0);
+    if rid == 12 {
+        let pid = ctx.param("id")
+        return reply_timed(ctx, 200, "application/json", "{\"success\":true,\"data\":{\"id\":\"" + pid + "\",\"status\":\"published\"}}", t0)
     }
-    if str_eq(path, "/") {
-        return reply_timed(req, 200, "application/json", "{\"message\":\"Welcome to KilatJS Core API!\",\"status\":\"success\"}", t0);
+    if rid == 13 {
+        let req_body = ctx.body()
+        let payload = if req_body != "" { req_body } else { "{}" }
+        return reply_timed(ctx, 200, "application/json", "{\"echo\":" + payload + "}", t0)
     }
-    if str_eq(path, "/about") {
-        return reply_timed(req, 200, "text/html; charset=utf-8",
-            "<!DOCTYPE html><html><head><title>About KilatJS Arca</title></head><body><h1>KilatJS on Arca Native</h1><p>100% Pure Arca kqueue HTTP/1.1 SSR &amp; API router.</p></body></html>", t0);
-    }
-    if str_eq(path, "/openapi.json") {
-        return reply_timed(req, 200, "application/json",
-            "{\"openapi\":\"3.0.0\",\"info\":{\"title\":\"KilatJS Arca API\",\"version\":\"0.2026.12\"}}", t0);
-    }
-    if str_eq(path, "/docs") {
-        return reply_timed(req, 200, "text/html; charset=utf-8",
-            "<!DOCTYPE html><html><head><title>KilatJS Arca Docs</title></head><body><h1>KilatJS Arca OpenAPI 3.0</h1><p><a href=\"/openapi.json\">/openapi.json</a></p></body></html>", t0);
-    }
-    if dispatch_api(req, method, path, start_sec, t0) == 1 {
-        return 0;
-    }
-    return reply_timed(req, 404, "application/json", "{\"error\":\"Not Found\"}", t0);
+    reply_timed(ctx, 404, "application/json", "{\"error\":\"Not Found\"}", t0)
 }
 
 fn resolve_port() -> i32 ! string {
-    let env_p: string = arca_env_get("PORT");
-    if arca_str_len(env_p) > 0 {
-        let p = arca_parse_int(env_p);
-        if p > 0 {
-            return p;
-        }
-        return fail("invalid PORT");
+    let env_p = env_get("PORT")
+    if env_p != "" {
+        let p = parse_int(env_p)
+        if p > 0 { return p }
+        return fail("invalid PORT")
     }
-    return 3000;
+    3000
 }
 
-fn run_kilat() -> i32 ! string {
-    let port = resolve_port()?;
-    let srv = arca_web_bind(port);
-    if srv == 0 {
-        return fail("failed to bind kqueue socket");
-    }
-    let start_sec = arca_time_ms() / 1000;
-    println("KilatJS (100% Pure Arca + kqueue) listening on port:");
-    println(port);
-    let running = 1;
-    let req: i64 = 0;
-    while running == 1 {
-        req = arca_web_next_request(srv);
-        if req != 0 {
-            dispatch(req, start_sec);
-            arca_request_arena_reset();
-        }
-    }
-    return 0;
+fn register_routes(app: App) {
+    app.get("/", 1)
+    app.get("/about", 2)
+    app.get("/openapi.json", 3)
+    app.get("/docs", 4)
+    let api = app.scope("/api")
+    api.get("/hello", 5)
+    api.get("/health", 6)
+    api.get("/profile", 7)
+    api.get("/users", 8)
+    api.post("/users", 9)
+    api.get("/users/:id", 10)
+    api.get("/posts", 11)
+    api.get("/posts/:id", 12)
+    api.post("/echo", 13)
 }
 
-fn main() {
-    let _res = run_kilat();
+fn main() -> i32 {
+    let p_res = resolve_port()
+    if p_res.is_err {
+        println("ERROR: " + p_res.err)
+        return 1
+    }
+    let port = p_res.ok
+
+    let app_res = App.bind(port)
+    if app_res.is_err {
+        println("ERROR: " + app_res.err)
+        return 1
+    }
+    let app = app_res.ok
+    register_routes(app)
+    let c_mw = cors()
+    let start_sec = now_ms() / 1000
+
+    println("KilatJS (Pure Arca + arca-web + arca-crypto) listening on port:")
+    println(port)
+
+    loop {
+        let ctx = app.next()
+        if !ctx.use_cors(c_mw) {
+            ctx.finish_log(app.log)
+            continue
+        }
+        let t0 = now_ns()
+        let rid = app.dispatch(ctx)
+        dispatch_route(ctx, rid, start_sec, t0)
+        ctx.finish_log(app.log)
+    }
+    0
 }

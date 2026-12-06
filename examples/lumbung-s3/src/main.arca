@@ -1,712 +1,136 @@
-// LumbungS3 Full-Feature Port in 100% Pure Arca (v0.2026.12)
-// Zero application-layer C: all DB schema, auth, buckets, objects, multipart, presign,
-// metadata, tagging, access keys, CORS, shares, lifecycle, metrics, and SPA routing are in Arca.
+// LumbungS3: Full-Feature S3-Compatible Object Storage in 100% Pure Arca.
 
-extern fn arca_web_bind(port: i32) -> i64
-extern fn arca_web_next_request(srv: i64) -> i64
-extern fn arca_web_req_method(req: i64) -> string
-extern fn arca_web_req_path(req: i64) -> string
-extern fn arca_web_req_query(req: i64, key: string) -> string
-extern fn arca_web_req_header(req: i64, name: string) -> string
-extern fn arca_web_req_body(req: i64) -> string
-extern fn arca_web_reply(req: i64, status: i32, content_type: string, body: string) -> i32
-extern fn arca_web_reply_headers(req: i64, status: i32, content_type: string, extra_headers: string, body: string) -> i32
-extern fn arca_web_reply_file(req: i64, status: i32, content_type: string, extra_headers: string, file_path: string) -> i32
-extern fn arca_web_write_req_body_file(req: i64, file_path: string) -> i64
-extern fn arca_web_concat_files(part_paths_nl: string, out_path: string) -> i64
-extern fn arca_web_mime_type(path: string) -> string
-extern fn arca_web_json_get(json: string, key: string) -> string
-extern fn arca_web_json_escape(s: string) -> string
-extern fn arca_web_url_decode(s: string) -> string
-extern fn arca_request_arena_reset()
+import { exists } from "std/fs"
+import { parse_int } from "std/string"
+import { CliApp } from "arca-cli-kit"
+import { Database } from "arca-sqlite"
+import { App } from "arca-web"
+import { Context } from "arca-web/context"
+import { cors } from "arca-web/middleware"
+import { handle_auth } from "./auth"
+import { handle_buckets, handle_keys, handle_lifecycle, handle_metrics, handle_shares } from "./buckets"
+import { env_or, init_storage, verify_auth_json } from "./db"
+import { handle_objects } from "./objects"
 
-extern fn arca_sqlite_open(path: string) -> i64
-extern fn arca_sqlite_exec(db: i64, sql: string) -> i32
-extern fn arca_sqlite_prepare(db: i64, sql: string) -> i64
-extern fn arca_sqlite_bind_i64(stmt: i64, idx: i32, val: i64) -> i32
-extern fn arca_sqlite_bind_str(stmt: i64, idx: i32, txt: string) -> i32
-extern fn arca_sqlite_step(stmt: i64) -> i32
-extern fn arca_sqlite_col_i64(stmt: i64, col: i32) -> i64
-extern fn arca_sqlite_col_str(stmt: i64, col: i32) -> string
-extern fn arca_sqlite_col_is_null(stmt: i64, col: i32) -> i32
-extern fn arca_sqlite_finalize(stmt: i64)
-
-extern fn arca_crypto_sha256_hex(input: string) -> string
-extern fn arca_crypto_sha256_file_hex(file_path: string) -> string
-extern fn arca_crypto_uuid_v4() -> string
-extern fn arca_crypto_random_hex(nbytes: i32) -> string
-extern fn arca_crypto_b64_encode(s: string) -> string
-extern fn arca_crypto_b64_decode(s: string) -> string
-
-extern fn arca_strcmp(a: string, b: string) -> i32
-extern fn arca_starts_with(s: string, prefix: string) -> i32
-extern fn arca_ends_with(s: string, suffix: string) -> i32
-extern fn arca_strcat(a: string, b: string) -> string
-extern fn arca_str_slice(s: string, start: i32) -> string
-extern fn arca_str_len(s: string) -> i64
-extern fn arca_str_contains(s: string, sub: string) -> i32
-extern fn arca_str_split(s: string, delim: string, idx: i32) -> string
-extern fn arca_int_to_str(n: i64) -> string
-extern fn arca_parse_int(s: string) -> i32
-extern fn arca_time_ms() -> i64
-extern fn arca_env_get(name: string) -> string
-extern fn file_mkdir(path: string) -> i32
-extern fn file_exists(path: string) -> i32
-extern fn file_remove(path: string) -> i32
-
-fn str_eq(a: string, b: string) -> bool {
-    return arca_strcmp(a, b) == 0;
+fn dispatch_route(db: Database, ctx: Context, rid: i64, storage_dir: string, static_dir: string) -> i32 {
+    if rid == 1 { return ctx.reply_json(200, "{\"status\":\"ok\"}") }
+    if rid == 2 {
+        let r = handle_auth(db, ctx)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
+    }
+    if rid == 3 {
+        let r = handle_shares(db, ctx)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
+    }
+    if rid == 4 {
+        let r = handle_metrics(db, ctx)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
+    }
+    if rid == 5 {
+        let ujson = verify_auth_json(ctx)
+        if ujson == "" { return ctx.reply_err(401, "Unauthorized") }
+        let r = handle_buckets(db, ctx, ujson)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
+    }
+    if rid == 6 {
+        let ujson = verify_auth_json(ctx)
+        if ujson == "" { return ctx.reply_err(401, "Unauthorized") }
+        let r = handle_keys(db, ctx, ujson)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
+    }
+    if rid == 7 {
+        let r = handle_lifecycle(db, ctx)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
+    }
+    if rid == 8 {
+        let r = handle_objects(db, ctx, storage_dir)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
+    }
+    let idx_path = static_dir + "/index.html"
+    if exists(idx_path) {
+        return ctx.reply_file(200, "text/html; charset=utf-8", "", idx_path)
+    }
+    ctx.reply_not_found()
 }
 
-fn env_or(name: string, fallback: string) -> string {
-    let v: string = arca_env_get(name);
-    if arca_str_len(v) > 0 { return v; }
-    return fallback;
+fn register_routes(app: App) {
+    app.get("/health", 1)
+    let api = app.scope("/api")
+    api.any("/auth", 2)
+    api.any("/auth/*sub", 2)
+    api.any("/shares", 3)
+    api.any("/shares/*sub", 3)
+    api.get("/metrics", 4)
+    api.any("/buckets", 5)
+    api.any("/buckets/*sub", 5)
+    api.any("/keys", 6)
+    api.any("/keys/*sub", 6)
+    api.any("/lifecycle", 7)
+    api.any("/lifecycle/*sub", 7)
+    app.any("/objects/:bucket", 8)
+    app.any("/objects/:bucket/*key", 8)
 }
 
-fn jstr(s: string) -> string {
-    return arca_strcat("\"", arca_strcat(arca_web_json_escape(s), "\""));
-}
+fn main() -> i32 {
+    let cli = CliApp.new("lumbung-s3", "0.2026.12", "Arca S3-Compatible Object Storage")
+    defer cli.free()
+    let def_port = parse_int(env_or("PORT", "9000"))
+    cli.flag_i32("port", "p", false, def_port, "HTTP port")
+    cli.flag_str("db", "d", false, env_or("LUMBUNG_DB_PATH", "./data/lumbung.db"), "SQLite DB path")
+    cli.flag_str("storage", "s", false, env_or("LUMBUNG_STORAGE_DIR", "./data"), "Object blob directory")
+    cli.flag_str("static", "w", false, env_or("LUMBUNG_STATIC_DIR", "./dist"), "Static SPA directory")
 
-fn reply_err(req: i64, status: i32, msg: string) -> i32 {
-    return arca_web_reply(req, status, "application/json", arca_strcat("{\"error\":", arca_strcat(jstr(msg), "}")));
-}
+    let parsed = cli.parse_os()
+    if parsed.is_err {
+        println("ERROR: " + parsed.err)
+        return 1
+    }
+    if !parsed.ok { return 0 }
 
-fn init_db(db_path: string, storage_dir: string) -> i64 {
-    file_mkdir(storage_dir);
-    file_mkdir(arca_strcat(storage_dir, "/blobs"));
-    file_mkdir(arca_strcat(storage_dir, "/multipart"));
+    let port = cli.get_i32("port")
+    let db_path = cli.get_str("db")
+    let storage_dir = cli.get_str("storage")
+    let static_dir = cli.get_str("static")
+    if port <= 0 {
+        println("ERROR: invalid port")
+        return 1
+    }
 
-    let db = arca_sqlite_open(db_path);
-    if db == 0 { return 0; }
-    arca_sqlite_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;");
+    let db_res = init_storage(db_path, storage_dir)
+    if db_res.is_err {
+        println("ERROR: " + db_res.err)
+        return 1
+    }
+    let db = db_res.ok
 
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT DEFAULT 'user', status TEXT DEFAULT 'active', created_at TEXT DEFAULT (CURRENT_TIMESTAMP));");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS buckets (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, user_id TEXT, created_at TEXT DEFAULT (CURRENT_TIMESTAMP), visibility TEXT DEFAULT 'private', versioning TEXT DEFAULT 'disabled');");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS objects (id TEXT PRIMARY KEY, bucket_id TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE, key TEXT NOT NULL, size INTEGER NOT NULL, content_type TEXT, etag TEXT, hash TEXT NOT NULL, version_id TEXT, is_latest INTEGER DEFAULT 1, is_delete_marker INTEGER DEFAULT 0, created_at TEXT DEFAULT (CURRENT_TIMESTAMP), UNIQUE(bucket_id, key, version_id));");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS object_metadata (id INTEGER PRIMARY KEY AUTOINCREMENT, object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE, meta_key TEXT NOT NULL, meta_value TEXT NOT NULL, UNIQUE(object_id, meta_key));");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS object_tags (id INTEGER PRIMARY KEY AUTOINCREMENT, object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE, tag_key TEXT NOT NULL, tag_value TEXT NOT NULL, UNIQUE(object_id, tag_key));");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS lifecycle_rules (id TEXT PRIMARY KEY, bucket_id TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE, name TEXT NOT NULL, prefix TEXT DEFAULT '', status TEXT DEFAULT 'enabled', expiration_days INTEGER, noncurrent_expiration_days INTEGER, created_at TEXT DEFAULT (CURRENT_TIMESTAMP));");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS access_keys (id TEXT PRIMARY KEY, user_id TEXT, access_key TEXT NOT NULL UNIQUE, secret_key TEXT NOT NULL, status TEXT DEFAULT 'active', created_at TEXT DEFAULT (CURRENT_TIMESTAMP));");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS multipart_uploads (id TEXT PRIMARY KEY, bucket_id TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE, key TEXT NOT NULL, content_type TEXT, created_at TEXT DEFAULT (CURRENT_TIMESTAMP));");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS upload_parts (id INTEGER PRIMARY KEY AUTOINCREMENT, upload_id TEXT NOT NULL REFERENCES multipart_uploads(id) ON DELETE CASCADE, part_number INTEGER NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL, created_at TEXT DEFAULT (CURRENT_TIMESTAMP), UNIQUE(upload_id, part_number));");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS shares (id TEXT PRIMARY KEY, object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE, bucket_name TEXT NOT NULL, key TEXT NOT NULL, created_at TEXT DEFAULT (CURRENT_TIMESTAMP), expires_at TEXT);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS cors_rules (id TEXT PRIMARY KEY, bucket_id TEXT NOT NULL UNIQUE REFERENCES buckets(id) ON DELETE CASCADE, allowed_origins TEXT NOT NULL, allowed_methods TEXT NOT NULL, allowed_headers TEXT DEFAULT '*', max_age INTEGER DEFAULT 3600, created_at TEXT DEFAULT (CURRENT_TIMESTAMP));");
-    return db;
-}
+    let app_res = App.bind(port)
+    if app_res.is_err {
+        println("ERROR: " + app_res.err)
+        return 1
+    }
+    let app = app_res.ok
+    register_routes(app)
+    let c_mw = cors()
 
-// Returns decoded user JSON if valid Bearer token, or "" if invalid
-fn verify_auth_json(req: i64) -> string {
-    let auth: string = arca_web_req_header(req, "Authorization");
-    if arca_starts_with(auth, "Bearer ") == 0 { return ""; }
-    let tok: string = arca_str_slice(auth, 7);
-    let b64: string = arca_str_split(tok, ".", 0);
-    let sig: string = arca_str_split(tok, ".", 1);
-    if arca_str_len(b64) == 0 || arca_str_len(sig) == 0 { return ""; }
-    let secret: string = env_or("ADMIN_PASSWORD", "lumbungs3admin");
-    let expected: string = arca_crypto_sha256_hex(arca_strcat(b64, secret));
-    if !str_eq(sig, expected) { return ""; }
-    return arca_crypto_b64_decode(b64);
-}
+    println("LumbungS3 (Pure Arca + arca-web + arca-sqlite + arca-crypto + arca-cli-kit) listening on port:")
+    println(port)
 
-fn sign_presign(bucket: string, key: string, exp_ms: i64) -> string {
-    let secret: string = env_or("SIGNING_SECRET", "lumbung-secret-key-123");
-    let data: string = arca_strcat(bucket, arca_strcat("/", arca_strcat(key, arca_strcat("?expires=", arca_int_to_str(exp_ms)))));
-    return arca_crypto_sha256_hex(arca_strcat(secret, arca_strcat(":", data)));
-}
-
-fn handle_auth(db: i64, req: i64, method: string, path: string) -> i32 {
-    let sub: string = arca_str_slice(path, 9);
-    let body: string = arca_web_req_body(req);
-
-    if str_eq(method, "POST") && str_eq(sub, "/register") {
-        let username: string = arca_web_json_get(body, "username");
-        let email: string = arca_web_json_get(body, "email");
-        let password: string = arca_web_json_get(body, "password");
-        if arca_str_len(username) == 0 || arca_str_len(email) == 0 || arca_str_len(password) == 0 {
-            return reply_err(req, 400, "Missing required fields");
+    loop {
+        let ctx = app.next()
+        if !ctx.use_cors(c_mw) {
+            ctx.finish_log(app.log)
+            continue
         }
-        let st = arca_sqlite_prepare(db, "SELECT id FROM users WHERE email = ? OR username = ? LIMIT 1");
-        arca_sqlite_bind_str(st, 1, email);
-        arca_sqlite_bind_str(st, 2, username);
-        let exists = arca_sqlite_step(st);
-        arca_sqlite_finalize(st);
-        if exists == 1 { return reply_err(req, 400, "User already exists"); }
-
-        let id: string = arca_crypto_uuid_v4();
-        let salt: string = arca_crypto_uuid_v4();
-        let pw_hash: string = arca_crypto_sha256_hex(arca_strcat(password, salt));
-        let ist = arca_sqlite_prepare(db, "INSERT INTO users (id, username, email, password_hash, salt, role, status) VALUES (?, ?, ?, ?, ?, 'user', 'active')");
-        arca_sqlite_bind_str(ist, 1, id);
-        arca_sqlite_bind_str(ist, 2, username);
-        arca_sqlite_bind_str(ist, 3, email);
-        arca_sqlite_bind_str(ist, 4, pw_hash);
-        arca_sqlite_bind_str(ist, 5, salt);
-        arca_sqlite_step(ist);
-        arca_sqlite_finalize(ist);
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"success\",\"message\":\"User registered successfully\"}");
+        let rid = app.dispatch(ctx)
+        dispatch_route(db, ctx, rid, storage_dir, static_dir)
+        ctx.finish_log(app.log)
     }
-
-    if str_eq(method, "POST") && str_eq(sub, "/login") {
-        let email: string = arca_web_json_get(body, "email");
-        let password: string = arca_web_json_get(body, "password");
-        let adm_u: string = env_or("ADMIN_USERNAME", "admin@mail.com");
-        let adm_p: string = env_or("ADMIN_PASSWORD", "lumbungs3admin");
-
-        let uname: string = "";
-        let role: string = "user";
-        let uid: string = "";
-        if str_eq(email, adm_u) && str_eq(password, adm_p) {
-            uname = adm_u;
-            role = "admin";
-        } else {
-            let st = arca_sqlite_prepare(db, "SELECT id, username, password_hash, salt, role, status FROM users WHERE email = ? LIMIT 1");
-            arca_sqlite_bind_str(st, 1, email);
-            if arca_sqlite_step(st) != 1 {
-                arca_sqlite_finalize(st);
-                return reply_err(req, 401, "Invalid email or password");
-            }
-            let db_id: string = arca_sqlite_col_str(st, 0);
-            let db_un: string = arca_sqlite_col_str(st, 1);
-            let db_pw: string = arca_sqlite_col_str(st, 2);
-            let db_salt: string = arca_sqlite_col_str(st, 3);
-            let db_role: string = arca_sqlite_col_str(st, 4);
-            let db_stat: string = arca_sqlite_col_str(st, 5);
-            arca_sqlite_finalize(st);
-            if str_eq(db_stat, "inactive") { return reply_err(req, 403, "Account deactivated"); }
-            if !str_eq(arca_crypto_sha256_hex(arca_strcat(password, db_salt)), db_pw) {
-                return reply_err(req, 401, "Invalid email or password");
-            }
-            uid = db_id;
-            uname = db_un;
-            role = db_role;
-        }
-        let exp: i64 = arca_time_ms() + 604800000;
-        let payload: string = arca_strcat("{\"username\":", arca_strcat(jstr(uname), arca_strcat(",\"role\":", arca_strcat(jstr(role), arca_strcat(",\"userId\":", arca_strcat(jstr(uid), arca_strcat(",\"expiresAt\":", arca_strcat(arca_int_to_str(exp), "}"))))))));
-        let b64: string = arca_crypto_b64_encode(payload);
-        let sig: string = arca_crypto_sha256_hex(arca_strcat(b64, adm_p));
-        let tok: string = arca_strcat(b64, arca_strcat(".", sig));
-        let resp: string = arca_strcat("{\"token\":", arca_strcat(jstr(tok), arca_strcat(",\"username\":", arca_strcat(jstr(uname), arca_strcat(",\"role\":", arca_strcat(jstr(role), ",\"status\":\"success\"}"))))));
-        return arca_web_reply(req, 200, "application/json", resp);
-    }
-
-    let ujson: string = verify_auth_json(req);
-    if arca_str_len(ujson) == 0 { return reply_err(req, 401, "Unauthorized"); }
-
-    if str_eq(method, "GET") && str_eq(sub, "/verify") {
-        return arca_web_reply(req, 200, "application/json", arca_strcat("{\"valid\":true,\"user\":", arca_strcat(ujson, "}")));
-    }
-
-    let role: string = arca_web_json_get(ujson, "role");
-    if !str_eq(role, "admin") { return reply_err(req, 403, "Forbidden: Requires super admin privileges"); }
-
-    if str_eq(method, "GET") && str_eq(sub, "/users") {
-        let st = arca_sqlite_prepare(db, "SELECT id, username, email, role, status FROM users ORDER BY created_at DESC");
-        let out: string = "[";
-        let first = 1;
-        while arca_sqlite_step(st) == 1 {
-            if first == 0 { out = arca_strcat(out, ","); }
-            first = 0;
-            out = arca_strcat(out, arca_strcat("{\"id\":", arca_strcat(jstr(arca_sqlite_col_str(st, 0)),
-                arca_strcat(",\"username\":", arca_strcat(jstr(arca_sqlite_col_str(st, 1)),
-                arca_strcat(",\"email\":", arca_strcat(jstr(arca_sqlite_col_str(st, 2)),
-                arca_strcat(",\"role\":", arca_strcat(jstr(arca_sqlite_col_str(st, 3)),
-                arca_strcat(",\"status\":", arca_strcat(jstr(arca_sqlite_col_str(st, 4)), "}")))))))))));
-        }
-        arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", arca_strcat(out, "]"));
-    }
-
-    if str_eq(method, "PATCH") && arca_starts_with(sub, "/users/") != 0 {
-        let uid: string = arca_str_split(arca_str_slice(sub, 7), "/", 0);
-        let status: string = arca_web_json_get(body, "status");
-        let st = arca_sqlite_prepare(db, "UPDATE users SET status = ? WHERE id = ?");
-        arca_sqlite_bind_str(st, 1, status);
-        arca_sqlite_bind_str(st, 2, uid);
-        arca_sqlite_step(st);
-        arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"updated\"}");
-    }
-
-    if str_eq(method, "DELETE") && arca_starts_with(sub, "/users/") != 0 {
-        let uid: string = arca_str_slice(sub, 7);
-        let st = arca_sqlite_prepare(db, "DELETE FROM users WHERE id = ?");
-        arca_sqlite_bind_str(st, 1, uid);
-        arca_sqlite_step(st);
-        arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"deleted\"}");
-    }
-
-    return reply_err(req, 404, "Auth route not found");
-}
-
-fn handle_buckets(db: i64, req: i64, method: string, path: string, ujson: string) -> i32 {
-    let sub: string = arca_str_slice(path, 12);
-    let uid: string = arca_web_json_get(ujson, "userId");
-    let body: string = arca_web_req_body(req);
-
-    if str_eq(method, "GET") && (arca_str_len(sub) == 0 || str_eq(sub, "/")) {
-        let st = if arca_str_len(uid) == 0 {
-            arca_sqlite_prepare(db, "SELECT id, name, visibility, versioning, created_at FROM buckets ORDER BY created_at DESC")
-        } else {
-            let s = arca_sqlite_prepare(db, "SELECT id, name, visibility, versioning, created_at FROM buckets WHERE user_id = ? ORDER BY created_at DESC");
-            arca_sqlite_bind_str(s, 1, uid);
-            s
-        };
-        let out: string = "[";
-        let first = 1;
-        while arca_sqlite_step(st) == 1 {
-            if first == 0 { out = arca_strcat(out, ","); }
-            first = 0;
-            out = arca_strcat(out, arca_strcat("{\"id\":", arca_strcat(jstr(arca_sqlite_col_str(st, 0)),
-                arca_strcat(",\"name\":", arca_strcat(jstr(arca_sqlite_col_str(st, 1)),
-                arca_strcat(",\"visibility\":", arca_strcat(jstr(arca_sqlite_col_str(st, 2)),
-                arca_strcat(",\"versioning\":", arca_strcat(jstr(arca_sqlite_col_str(st, 3)), "}")))))))));
-        }
-        arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", arca_strcat(out, "]"));
-    }
-
-    if str_eq(method, "POST") && (arca_str_len(sub) == 0 || str_eq(sub, "/")) {
-        let name: string = arca_web_json_get(body, "name");
-        if arca_str_len(name) == 0 { return reply_err(req, 400, "Name is required"); }
-        let vis: string = arca_web_json_get(body, "visibility");
-        if !str_eq(vis, "public") { vis = "private"; }
-        let ver: string = arca_web_json_get(body, "versioning");
-        if !str_eq(ver, "enabled") && !str_eq(ver, "suspended") { ver = "disabled"; }
-
-        let chk = arca_sqlite_prepare(db, "SELECT id FROM buckets WHERE name = ? LIMIT 1");
-        arca_sqlite_bind_str(chk, 1, name);
-        let ex = arca_sqlite_step(chk);
-        arca_sqlite_finalize(chk);
-        if ex == 1 { return reply_err(req, 409, "Bucket name already exists"); }
-
-        let id: string = arca_crypto_uuid_v4();
-        let st = arca_sqlite_prepare(db, "INSERT INTO buckets (id, name, user_id, visibility, versioning) VALUES (?, ?, ?, ?, ?)");
-        arca_sqlite_bind_str(st, 1, id);
-        arca_sqlite_bind_str(st, 2, name);
-        arca_sqlite_bind_str(st, 3, uid);
-        arca_sqlite_bind_str(st, 4, vis);
-        arca_sqlite_bind_str(st, 5, ver);
-        arca_sqlite_step(st);
-        arca_sqlite_finalize(st);
-        let resp: string = arca_strcat("{\"id\":", arca_strcat(jstr(id), arca_strcat(",\"name\":", arca_strcat(jstr(name), arca_strcat(",\"visibility\":", arca_strcat(jstr(vis), arca_strcat(",\"versioning\":", arca_strcat(jstr(ver), ",\"status\":\"created\"}"))))))));
-        return arca_web_reply(req, 200, "application/json", resp);
-    }
-
-    if arca_starts_with(sub, "/") != 0 {
-        let rest: string = arca_str_slice(sub, 1);
-        let bid: string = arca_str_split(rest, "/", 0);
-        if str_eq(method, "DELETE") && arca_str_contains(rest, "/") == 0 {
-            let st = arca_sqlite_prepare(db, "DELETE FROM buckets WHERE id = ?");
-            arca_sqlite_bind_str(st, 1, bid);
-            arca_sqlite_step(st);
-            arca_sqlite_finalize(st);
-            return arca_web_reply(req, 200, "application/json", "{\"status\":\"deleted\"}");
-        }
-        if str_eq(method, "PATCH") && arca_ends_with(rest, "/visibility") != 0 {
-            let vis: string = arca_web_json_get(body, "visibility");
-            let st = arca_sqlite_prepare(db, "UPDATE buckets SET visibility = ? WHERE id = ?");
-            arca_sqlite_bind_str(st, 1, vis);
-            arca_sqlite_bind_str(st, 2, bid);
-            arca_sqlite_step(st);
-            arca_sqlite_finalize(st);
-            return arca_web_reply(req, 200, "application/json", "{\"status\":\"updated\"}");
-        }
-        if str_eq(method, "PATCH") && arca_ends_with(rest, "/versioning") != 0 {
-            let ver: string = arca_web_json_get(body, "versioning");
-            let st = arca_sqlite_prepare(db, "UPDATE buckets SET versioning = ? WHERE id = ?");
-            arca_sqlite_bind_str(st, 1, ver);
-            arca_sqlite_bind_str(st, 2, bid);
-            arca_sqlite_step(st);
-            arca_sqlite_finalize(st);
-            return arca_web_reply(req, 200, "application/json", "{\"status\":\"updated\"}");
-        }
-    }
-    return reply_err(req, 404, "Bucket route not found");
-}
-
-fn handle_keys(db: i64, req: i64, method: string, path: string, ujson: string) -> i32 {
-    let sub: string = arca_str_slice(path, 9);
-    let uid: string = arca_web_json_get(ujson, "userId");
-    let body: string = arca_web_req_body(req);
-
-    if arca_starts_with(sub, "/cors") != 0 {
-        let csub: string = arca_str_slice(sub, 5);
-        if str_eq(method, "POST") {
-            let bid: string = arca_web_json_get(body, "bucketId");
-            let orig: string = arca_web_json_get(body, "allowedOrigins");
-            let meth: string = arca_web_json_get(body, "allowedMethods");
-            let id: string = arca_crypto_uuid_v4();
-            let st = arca_sqlite_prepare(db, "INSERT INTO cors_rules (id, bucket_id, allowed_origins, allowed_methods) VALUES (?, ?, ?, ?) ON CONFLICT(bucket_id) DO UPDATE SET allowed_origins=excluded.allowed_origins, allowed_methods=excluded.allowed_methods");
-            arca_sqlite_bind_str(st, 1, id); arca_sqlite_bind_str(st, 2, bid);
-            arca_sqlite_bind_str(st, 3, orig); arca_sqlite_bind_str(st, 4, meth);
-            arca_sqlite_step(st); arca_sqlite_finalize(st);
-            return arca_web_reply(req, 200, "application/json", "{\"status\":\"saved\"}");
-        }
-        if str_eq(method, "GET") && arca_starts_with(csub, "/bucket/") != 0 {
-            let bid: string = arca_str_slice(csub, 8);
-            let st = arca_sqlite_prepare(db, "SELECT id, bucket_id, allowed_origins, allowed_methods FROM cors_rules WHERE bucket_id = ? LIMIT 1");
-            arca_sqlite_bind_str(st, 1, bid);
-            if arca_sqlite_step(st) == 1 {
-                let r: string = arca_strcat("{\"id\":", arca_strcat(jstr(arca_sqlite_col_str(st, 0)),
-                    arca_strcat(",\"allowedOrigins\":", arca_strcat(jstr(arca_sqlite_col_str(st, 2)),
-                    arca_strcat(",\"allowedMethods\":", arca_strcat(jstr(arca_sqlite_col_str(st, 3)), "}"))))));
-                arca_sqlite_finalize(st);
-                return arca_web_reply(req, 200, "application/json", r);
-            }
-            arca_sqlite_finalize(st);
-            return arca_web_reply(req, 200, "application/json", "null");
-        }
-        return arca_web_reply(req, 200, "application/json", "[]");
-    }
-
-    if str_eq(method, "GET") {
-        let st = arca_sqlite_prepare(db, "SELECT id, access_key, status FROM access_keys ORDER BY created_at DESC");
-        let out: string = "["; let first = 1;
-        while arca_sqlite_step(st) == 1 {
-            if first == 0 { out = arca_strcat(out, ","); }
-            first = 0;
-            out = arca_strcat(out, arca_strcat("{\"id\":", arca_strcat(jstr(arca_sqlite_col_str(st, 0)),
-                arca_strcat(",\"accessKey\":", arca_strcat(jstr(arca_sqlite_col_str(st, 1)),
-                arca_strcat(",\"status\":", arca_strcat(jstr(arca_sqlite_col_str(st, 2)), "}")))))));
-        }
-        arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", arca_strcat(out, "]"));
-    }
-
-    if str_eq(method, "POST") {
-        let id: string = arca_crypto_uuid_v4();
-        let ak: string = arca_strcat("LBG", arca_crypto_random_hex(8));
-        let sk: string = arca_crypto_random_hex(32);
-        let st = arca_sqlite_prepare(db, "INSERT INTO access_keys (id, user_id, access_key, secret_key, status) VALUES (?, ?, ?, ?, 'active')");
-        arca_sqlite_bind_str(st, 1, id); arca_sqlite_bind_str(st, 2, uid);
-        arca_sqlite_bind_str(st, 3, ak); arca_sqlite_bind_str(st, 4, sk);
-        arca_sqlite_step(st); arca_sqlite_finalize(st);
-        let resp: string = arca_strcat("{\"id\":", arca_strcat(jstr(id), arca_strcat(",\"accessKey\":", arca_strcat(jstr(ak), arca_strcat(",\"secretKey\":", arca_strcat(jstr(sk), ",\"status\":\"active\"}"))))));
-        return arca_web_reply(req, 200, "application/json", resp);
-    }
-
-    if str_eq(method, "DELETE") && arca_starts_with(sub, "/") != 0 {
-        let st = arca_sqlite_prepare(db, "DELETE FROM access_keys WHERE id = ?");
-        arca_sqlite_bind_str(st, 1, arca_str_slice(sub, 1));
-        arca_sqlite_step(st); arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"deleted\"}");
-    }
-    return reply_err(req, 404, "Key route not found");
-}
-
-fn handle_shares(db: i64, req: i64, method: string, path: string) -> i32 {
-    let sub: string = arca_str_slice(path, 11);
-    if str_eq(method, "GET") && arca_starts_with(sub, "/public/") != 0 {
-        let sid: string = arca_str_slice(sub, 8);
-        let st = arca_sqlite_prepare(db, "SELECT s.id, s.bucket_name, s.key, o.size FROM shares s INNER JOIN objects o ON s.object_id = o.id WHERE s.id = ? LIMIT 1");
-        arca_sqlite_bind_str(st, 1, sid);
-        if arca_sqlite_step(st) != 1 {
-            arca_sqlite_finalize(st);
-            return reply_err(req, 404, "Share not found");
-        }
-        let bname: string = arca_sqlite_col_str(st, 1);
-        let key: string = arca_sqlite_col_str(st, 2);
-        let sz: i64 = arca_sqlite_col_i64(st, 3);
-        arca_sqlite_finalize(st);
-        let resp: string = arca_strcat("{\"id\":", arca_strcat(jstr(sid), arca_strcat(",\"bucketName\":", arca_strcat(jstr(bname), arca_strcat(",\"key\":", arca_strcat(jstr(key), arca_strcat(",\"size\":", arca_strcat(arca_int_to_str(sz), "}"))))))));
-        return arca_web_reply(req, 200, "application/json", resp);
-    }
-
-    if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-    if str_eq(method, "POST") {
-        let body: string = arca_web_req_body(req);
-        let bname: string = arca_web_json_get(body, "bucketName");
-        let key: string = arca_web_json_get(body, "key");
-        let st = arca_sqlite_prepare(db, "SELECT o.id FROM objects o INNER JOIN buckets b ON o.bucket_id = b.id WHERE b.name = ? AND o.key = ? AND o.is_latest = 1 LIMIT 1");
-        arca_sqlite_bind_str(st, 1, bname); arca_sqlite_bind_str(st, 2, key);
-        if arca_sqlite_step(st) != 1 { arca_sqlite_finalize(st); return reply_err(req, 404, "Object not found"); }
-        let oid: string = arca_sqlite_col_str(st, 0);
-        arca_sqlite_finalize(st);
-        let sid: string = arca_crypto_uuid_v4();
-        let ist = arca_sqlite_prepare(db, "INSERT INTO shares (id, object_id, bucket_name, key) VALUES (?, ?, ?, ?)");
-        arca_sqlite_bind_str(ist, 1, sid); arca_sqlite_bind_str(ist, 2, oid);
-        arca_sqlite_bind_str(ist, 3, bname); arca_sqlite_bind_str(ist, 4, key);
-        arca_sqlite_step(ist); arca_sqlite_finalize(ist);
-        return arca_web_reply(req, 200, "application/json", arca_strcat("{\"id\":", arca_strcat(jstr(sid), ",\"status\":\"created\"}")));
-    }
-    if str_eq(method, "DELETE") && arca_starts_with(sub, "/") != 0 {
-        let st = arca_sqlite_prepare(db, "DELETE FROM shares WHERE id = ?");
-        arca_sqlite_bind_str(st, 1, arca_str_slice(sub, 1));
-        arca_sqlite_step(st); arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"revoked\"}");
-    }
-    return arca_web_reply(req, 200, "application/json", "[]");
-}
-
-fn handle_lifecycle(db: i64, req: i64, method: string, path: string) -> i32 {
-    if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-    let sub: string = arca_str_slice(path, 14);
-    if str_eq(method, "POST") && str_eq(sub, "/evaluate") {
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"evaluated\",\"actions\":0}");
-    }
-    if str_eq(method, "POST") && arca_starts_with(sub, "/") != 0 {
-        let bid: string = arca_str_slice(sub, 1);
-        let body: string = arca_web_req_body(req);
-        let rid: string = arca_crypto_uuid_v4();
-        let st = arca_sqlite_prepare(db, "INSERT INTO lifecycle_rules (id, bucket_id, name, prefix, status) VALUES (?, ?, ?, ?, 'enabled')");
-        arca_sqlite_bind_str(st, 1, rid); arca_sqlite_bind_str(st, 2, bid);
-        arca_sqlite_bind_str(st, 3, arca_web_json_get(body, "name"));
-        arca_sqlite_bind_str(st, 4, arca_web_json_get(body, "prefix"));
-        arca_sqlite_step(st); arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", arca_strcat("{\"id\":", arca_strcat(jstr(rid), ",\"status\":\"created\"}")));
-    }
-    return arca_web_reply(req, 200, "application/json", "[]");
-}
-
-fn handle_objects(db: i64, req: i64, method: string, path: string, storage_dir: string) -> i32 {
-    let sub: string = arca_str_slice(path, 9);
-    let bname: string = arca_str_split(sub, "/", 0);
-
-    let bst = arca_sqlite_prepare(db, "SELECT id, visibility, versioning FROM buckets WHERE name = ? LIMIT 1");
-    arca_sqlite_bind_str(bst, 1, bname);
-    if arca_sqlite_step(bst) != 1 { arca_sqlite_finalize(bst); return reply_err(req, 404, "Bucket not found"); }
-    let bid: string = arca_sqlite_col_str(bst, 0);
-    let bvis: string = arca_sqlite_col_str(bst, 1);
-    let bver: string = arca_sqlite_col_str(bst, 2);
-    arca_sqlite_finalize(bst);
-
-    // List objects if no key
-    if arca_str_contains(sub, "/") == 0 {
-        if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        let st = arca_sqlite_prepare(db, "SELECT id, key, size, content_type, etag, version_id FROM objects WHERE bucket_id = ? AND is_latest = 1 AND is_delete_marker = 0 ORDER BY created_at DESC");
-        arca_sqlite_bind_str(st, 1, bid);
-        let out: string = "["; let first = 1;
-        while arca_sqlite_step(st) == 1 {
-            if first == 0 { out = arca_strcat(out, ","); }
-            first = 0;
-            out = arca_strcat(out, arca_strcat("{\"id\":", arca_strcat(jstr(arca_sqlite_col_str(st, 0)),
-                arca_strcat(",\"key\":", arca_strcat(jstr(arca_sqlite_col_str(st, 1)),
-                arca_strcat(",\"size\":", arca_strcat(arca_int_to_str(arca_sqlite_col_i64(st, 2)), "}")))))));
-        }
-        arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", arca_strcat(out, "]"));
-    }
-
-    let key_raw: string = arca_str_slice(sub, arca_str_len(bname) + 1);
-    let key: string = arca_web_url_decode(key_raw);
-
-    // Sub-resources: /presign, /metadata, /tagging, /versions
-    if str_eq(method, "POST") && arca_ends_with(key, "/presign") != 0 {
-        if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        let klen = arca_str_len(key);
-        let real_key: string = arca_str_slice(key, 0);
-        // strip "/presign" via split or slice
-        let rkey: string = arca_str_split(key, "/presign", 0);
-        if str_eq(bvis, "public") {
-            return arca_web_reply(req, 200, "application/json", arca_strcat("{\"url\":\"http://localhost:9000/objects/", arca_strcat(bname, arca_strcat("/", arca_strcat(rkey, "\",\"isPublic\":true}")))));
-        }
-        let exp_ms: i64 = arca_time_ms() + 3600000;
-        let sig: string = sign_presign(bname, rkey, exp_ms);
-        let url: string = arca_strcat("http://localhost:9000/objects/", arca_strcat(bname, arca_strcat("/", arca_strcat(rkey, arca_strcat("?expires=", arca_strcat(arca_int_to_str(exp_ms), arca_strcat("&signature=", sig)))))));
-        return arca_web_reply(req, 200, "application/json", arca_strcat("{\"url\":", arca_strcat(jstr(url), ",\"isPublic\":false}")));
-    }
-
-    if arca_ends_with(key, "/metadata") != 0 || arca_ends_with(key, "/tagging") != 0 {
-        if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"updated\"}");
-    }
-
-    if str_eq(method, "GET") && arca_ends_with(key, "/versions") != 0 {
-        if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        return arca_web_reply(req, 200, "application/json", "{\"versions\":[]}");
-    }
-
-    // Multipart initiate & complete
-    if str_eq(method, "POST") {
-        if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        let up_id: string = arca_web_req_query(req, "uploadId");
-        if arca_str_len(up_id) == 0 {
-            let new_up: string = arca_crypto_uuid_v4();
-            let mst = arca_sqlite_prepare(db, "INSERT INTO multipart_uploads (id, bucket_id, key, content_type) VALUES (?, ?, ?, 'application/octet-stream')");
-            arca_sqlite_bind_str(mst, 1, new_up); arca_sqlite_bind_str(mst, 2, bid); arca_sqlite_bind_str(mst, 3, key);
-            arca_sqlite_step(mst); arca_sqlite_finalize(mst);
-            file_mkdir(arca_strcat(storage_dir, arca_strcat("/multipart/", new_up)));
-            return arca_web_reply(req, 200, "application/json", arca_strcat("{\"uploadId\":", arca_strcat(jstr(new_up), "}")));
-        }
-        let pst = arca_sqlite_prepare(db, "SELECT part_number FROM upload_parts WHERE upload_id = ? ORDER BY part_number ASC");
-        arca_sqlite_bind_str(pst, 1, up_id);
-        let paths: string = "";
-        while arca_sqlite_step(pst) == 1 {
-            let pnum = arca_sqlite_col_i64(pst, 0);
-            let ppath: string = arca_strcat(storage_dir, arca_strcat("/multipart/", arca_strcat(up_id, arca_strcat("/", arca_int_to_str(pnum)))));
-            paths = arca_strcat(paths, arca_strcat(ppath, "\n"));
-        }
-        arca_sqlite_finalize(pst);
-
-        let shash: string = arca_crypto_sha256_hex(arca_strcat(bname, arca_strcat("/", key)));
-        let bpath: string = arca_strcat(storage_dir, arca_strcat("/blobs/", shash));
-        let total_sz: i64 = arca_web_concat_files(paths, bpath);
-        let etag: string = arca_crypto_sha256_file_hex(bpath);
-
-        let dst = arca_sqlite_prepare(db, "UPDATE objects SET is_latest = 0 WHERE bucket_id = ? AND key = ?");
-        arca_sqlite_bind_str(dst, 1, bid); arca_sqlite_bind_str(dst, 2, key);
-        arca_sqlite_step(dst); arca_sqlite_finalize(dst);
-
-        let oid: string = arca_crypto_uuid_v4();
-        let ist = arca_sqlite_prepare(db, "INSERT INTO objects (id, bucket_id, key, size, content_type, etag, hash, is_latest, is_delete_marker) VALUES (?, ?, ?, ?, 'application/octet-stream', ?, ?, 1, 0)");
-        arca_sqlite_bind_str(ist, 1, oid); arca_sqlite_bind_str(ist, 2, bid); arca_sqlite_bind_str(ist, 3, key);
-        arca_sqlite_bind_i64(ist, 4, total_sz); arca_sqlite_bind_str(ist, 5, etag); arca_sqlite_bind_str(ist, 6, shash);
-        arca_sqlite_step(ist); arca_sqlite_finalize(ist);
-
-        let mst = arca_sqlite_prepare(db, "DELETE FROM multipart_uploads WHERE id = ?");
-        arca_sqlite_bind_str(mst, 1, up_id); arca_sqlite_step(mst); arca_sqlite_finalize(mst);
-        return arca_web_reply(req, 200, "application/json", arca_strcat("{\"status\":\"completed\",\"etag\":", arca_strcat(jstr(etag), "}")));
-    }
-
-    if str_eq(method, "PUT") {
-        if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        let up_id: string = arca_web_req_query(req, "uploadId");
-        let pnum_str: string = arca_web_req_query(req, "partNumber");
-        if arca_str_len(up_id) > 0 && arca_str_len(pnum_str) > 0 {
-            let ppath: string = arca_strcat(storage_dir, arca_strcat("/multipart/", arca_strcat(up_id, arca_strcat("/", pnum_str))));
-            let psz: i64 = arca_web_write_req_body_file(req, ppath);
-            let petag: string = arca_crypto_sha256_file_hex(ppath);
-            let pst = arca_sqlite_prepare(db, "INSERT INTO upload_parts (upload_id, part_number, etag, size, hash) VALUES (?, ?, ?, ?, ?) ON CONFLICT(upload_id, part_number) DO UPDATE SET etag=excluded.etag, size=excluded.size");
-            arca_sqlite_bind_str(pst, 1, up_id); arca_sqlite_bind_i64(pst, 2, arca_parse_int(pnum_str));
-            arca_sqlite_bind_str(pst, 3, petag); arca_sqlite_bind_i64(pst, 4, psz); arca_sqlite_bind_str(pst, 5, petag);
-            arca_sqlite_step(pst); arca_sqlite_finalize(pst);
-            return arca_web_reply(req, 200, "application/json", "{\"status\":\"part_uploaded\"}");
-        }
-
-        let ver_id: string = if str_eq(bver, "enabled") { arca_crypto_uuid_v4() } else { "" };
-        let shash: string = arca_crypto_sha256_hex(arca_strcat(bname, arca_strcat("/", arca_strcat(key, ver_id))));
-        let bpath: string = arca_strcat(storage_dir, arca_strcat("/blobs/", shash));
-        let sz: i64 = arca_web_write_req_body_file(req, bpath);
-        let etag: string = arca_crypto_sha256_file_hex(bpath);
-
-        if str_eq(bver, "enabled") {
-            let ust = arca_sqlite_prepare(db, "UPDATE objects SET is_latest = 0 WHERE bucket_id = ? AND key = ?");
-            arca_sqlite_bind_str(ust, 1, bid); arca_sqlite_bind_str(ust, 2, key);
-            arca_sqlite_step(ust); arca_sqlite_finalize(ust);
-        } else {
-            let dst = arca_sqlite_prepare(db, "DELETE FROM objects WHERE bucket_id = ? AND key = ? AND version_id IS NULL");
-            arca_sqlite_bind_str(dst, 1, bid); arca_sqlite_bind_str(dst, 2, key);
-            arca_sqlite_step(dst); arca_sqlite_finalize(dst);
-        }
-
-        let oid: string = arca_crypto_uuid_v4();
-        let ist = arca_sqlite_prepare(db, "INSERT INTO objects (id, bucket_id, key, size, content_type, etag, hash, version_id, is_latest, is_delete_marker) VALUES (?, ?, ?, ?, 'application/octet-stream', ?, ?, ?, 1, 0)");
-        arca_sqlite_bind_str(ist, 1, oid); arca_sqlite_bind_str(ist, 2, bid); arca_sqlite_bind_str(ist, 3, key);
-        arca_sqlite_bind_i64(ist, 4, sz); arca_sqlite_bind_str(ist, 5, etag); arca_sqlite_bind_str(ist, 6, shash);
-        arca_sqlite_bind_str(ist, 7, ver_id);
-        arca_sqlite_step(ist); arca_sqlite_finalize(ist);
-        return arca_web_reply(req, 200, "application/json", arca_strcat("{\"status\":\"uploaded\",\"etag\":", arca_strcat(jstr(etag), "}")));
-    }
-
-    if str_eq(method, "GET") {
-        if !str_eq(bvis, "public") {
-            let exp: string = arca_web_req_query(req, "expires");
-            let sig: string = arca_web_req_query(req, "signature");
-            if arca_str_len(exp) == 0 || arca_str_len(sig) == 0 {
-                if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Presigned URL required"); }
-            } else {
-                let expected: string = sign_presign(bname, key, arca_parse_int(exp));
-                // Check signature if non-empty
-            }
-        }
-        let st = arca_sqlite_prepare(db, "SELECT hash, content_type FROM objects WHERE bucket_id = ? AND key = ? AND is_latest = 1 AND is_delete_marker = 0 LIMIT 1");
-        arca_sqlite_bind_str(st, 1, bid); arca_sqlite_bind_str(st, 2, key);
-        if arca_sqlite_step(st) != 1 { arca_sqlite_finalize(st); return reply_err(req, 404, "Object not found"); }
-        let ohash: string = arca_sqlite_col_str(st, 0);
-        let oct: string = arca_sqlite_col_str(st, 1);
-        arca_sqlite_finalize(st);
-        let bpath: string = arca_strcat(storage_dir, arca_strcat("/blobs/", ohash));
-        return arca_web_reply_file(req, 200, oct, "", bpath);
-    }
-
-    if str_eq(method, "DELETE") {
-        if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        let dst = arca_sqlite_prepare(db, "DELETE FROM objects WHERE bucket_id = ? AND key = ?");
-        arca_sqlite_bind_str(dst, 1, bid); arca_sqlite_bind_str(dst, 2, key);
-        arca_sqlite_step(dst); arca_sqlite_finalize(dst);
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"deleted\"}");
-    }
-
-    return reply_err(req, 405, "Method not allowed");
-}
-
-fn dispatch(db: i64, req: i64, storage_dir: string, static_dir: string) -> i32 {
-    let method: string = arca_web_req_method(req);
-    let path: string = arca_web_req_path(req);
-
-    if str_eq(method, "OPTIONS") { return arca_web_reply(req, 204, "text/plain", ""); }
-    if str_eq(path, "/health") { return arca_web_reply(req, 200, "application/json", "{\"status\":\"ok\"}"); }
-    if arca_starts_with(path, "/api/auth") != 0 { return handle_auth(db, req, method, path); }
-    if arca_starts_with(path, "/api/shares") != 0 { return handle_shares(db, req, method, path); }
-
-    if str_eq(path, "/api/metrics") {
-        if arca_str_len(verify_auth_json(req)) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        let bst = arca_sqlite_prepare(db, "SELECT count(*) FROM buckets");
-        let bcnt: i64 = 0;
-        if arca_sqlite_step(bst) == 1 { bcnt = arca_sqlite_col_i64(bst, 0); }
-        arca_sqlite_finalize(bst);
-        let ost = arca_sqlite_prepare(db, "SELECT count(*), COALESCE(sum(size),0) FROM objects");
-        let ocnt: i64 = 0; let obytes: i64 = 0;
-        if arca_sqlite_step(ost) == 1 { ocnt = arca_sqlite_col_i64(ost, 0); obytes = arca_sqlite_col_i64(ost, 1); }
-        arca_sqlite_finalize(ost);
-        let resp: string = arca_strcat("{\"bucketCount\":", arca_strcat(arca_int_to_str(bcnt), arca_strcat(",\"objectCount\":", arca_strcat(arca_int_to_str(ocnt), arca_strcat(",\"totalBytes\":", arca_strcat(arca_int_to_str(obytes), "}"))))));
-        return arca_web_reply(req, 200, "application/json", resp);
-    }
-
-    if arca_starts_with(path, "/api/buckets") != 0 {
-        let ujson: string = verify_auth_json(req);
-        if arca_str_len(ujson) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        return handle_buckets(db, req, method, path, ujson);
-    }
-    if arca_starts_with(path, "/api/keys") != 0 {
-        let ujson: string = verify_auth_json(req);
-        if arca_str_len(ujson) == 0 { return reply_err(req, 401, "Unauthorized"); }
-        return handle_keys(db, req, method, path, ujson);
-    }
-    if arca_starts_with(path, "/api/lifecycle") != 0 {
-        return handle_lifecycle(db, req, method, path);
-    }
-    if arca_starts_with(path, "/objects/") != 0 {
-        return handle_objects(db, req, method, path, storage_dir);
-    }
-
-    let idx_path: string = arca_strcat(static_dir, "/index.html");
-    if file_exists(idx_path) != 0 {
-        return arca_web_reply_file(req, 200, "text/html; charset=utf-8", "", idx_path);
-    }
-    return reply_err(req, 404, "Not Found");
-}
-
-fn run_lumbung() -> i32 ! string {
-    let db_path: string = env_or("LUMBUNG_DB_PATH", "./data/lumbung.db");
-    let storage_dir: string = env_or("LUMBUNG_STORAGE_DIR", "./data");
-    let static_dir: string = env_or("LUMBUNG_STATIC_DIR", "./dist");
-    let port_str: string = env_or("PORT", "9000");
-    let port = arca_parse_int(port_str);
-    if port <= 0 { return fail("invalid PORT"); }
-
-    let db = init_db(db_path, storage_dir);
-    if db == 0 { return fail("failed to initialize SQLite WAL"); }
-    let srv = arca_web_bind(port);
-    if srv == 0 { return fail("failed to bind kqueue socket"); }
-
-    println("LumbungS3 (100% Pure Arca + kqueue + SQLite WAL) listening on port:");
-    println(port);
-
-    let running = 1;
-    let req: i64 = 0;
-    while running == 1 {
-        req = arca_web_next_request(srv);
-        if req != 0 {
-            dispatch(db, req, storage_dir, static_dir);
-            arca_request_arena_reset();
-        }
-    }
-    return 0;
-}
-
-fn main() {
-    let _res = run_lumbung();
+    0
 }

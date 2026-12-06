@@ -56,6 +56,11 @@ if [ "$DL_SHA" != "$EXP_SHA" ]; then
   echo "FAIL: SHA-256 mismatch! got=$DL_SHA expected=$EXP_SHA"
   exit 1
 fi
+TAMPERED_URL="${PRESIGN_URL}deadbeef"
+test "$(curl -s -o /dev/null -w "%{http_code}" "$TAMPERED_URL")" = "403"
+EXPIRED_URL=$(curl -sf -X POST "$BASE/objects/photos/hello.txt/presign" -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"expires":-10}' | python3 -c "import sys,json; print(json.load(sys.stdin)['url'])" | sed "s|http://localhost:9000|$BASE|")
+test "$(curl -s -o /dev/null -w "%{http_code}" "$EXPIRED_URL")" = "403"
 
 UP_ID=$(curl -sf -X POST "$BASE/objects/photos/big.bin?uploads" -H "Authorization: Bearer $ADMIN_TOKEN" | python3 -c "import sys,json; print(json.load(sys.stdin)['uploadId'])")
 curl -sf -X PUT "$BASE/objects/photos/big.bin?uploadId=$UP_ID&partNumber=1" -H "Authorization: Bearer $ADMIN_TOKEN" --data-binary "PART1-" | grep -q 'part_uploaded'
@@ -64,11 +69,20 @@ curl -sf -X POST "$BASE/objects/photos/big.bin?uploadId=$UP_ID" -H "Authorizatio
 test "$(curl -sf "$BASE/objects/photos/big.bin" -H "Authorization: Bearer $ADMIN_TOKEN")" = "PART1-PART2"
 
 curl -sf -X PUT "$BASE/objects/photos/hello.txt/metadata" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"author":"arca"}' | grep -q 'updated'
+curl -sf "$BASE/objects/photos/hello.txt/metadata" -H "Authorization: Bearer $ADMIN_TOKEN" | grep -q '"author":"arca"'
 curl -sf -X PUT "$BASE/objects/photos/hello.txt/tagging" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"env":"prod"}' | grep -q 'updated'
+curl -sf "$BASE/objects/photos/hello.txt/tagging" -H "Authorization: Bearer $ADMIN_TOKEN" | grep -q '"env":"prod"'
+curl -sf "$BASE/objects/photos/hello.txt/versions" -H "Authorization: Bearer $ADMIN_TOKEN" | grep -q '"isLatest":true'
 curl -sf -X POST "$BASE/api/keys" -H "Authorization: Bearer $ADMIN_TOKEN" | grep -q 'LBG'
 SHARE_ID=$(curl -sf -X POST "$BASE/api/shares" -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"bucketName":"photos","key":"hello.txt"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
 curl -sf "$BASE/api/shares/public/$SHARE_ID" | grep -q '"key":"hello.txt"'
 curl -sf "$BASE/api/metrics" -H "Authorization: Bearer $ADMIN_TOKEN" | grep -q '"bucketCount":1'
+
+curl -sf -X PUT "$BASE/objects/photos/temp/expire.txt" -H "Authorization: Bearer $ADMIN_TOKEN" --data-binary "tmp-expire" | grep -q 'uploaded'
+curl -sf -X POST "$BASE/api/lifecycle/$BUCKET_ID" -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"expire-tmp","prefix":"temp/","expirationDays":0}' | grep -q 'created'
+curl -sf -X POST "$BASE/api/lifecycle/evaluate" -H "Authorization: Bearer $ADMIN_TOKEN" | grep -q '"actions":1'
+test "$(curl -s -o /dev/null -w "%{http_code}" "$BASE/objects/photos/temp/expire.txt" -H "Authorization: Bearer $ADMIN_TOKEN")" = "404"
 
 WAL_MODE=$(sqlite3 /tmp/lbg_e2e_data/lumbung.db "PRAGMA journal_mode;")
 test "$WAL_MODE" = "wal"

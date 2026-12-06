@@ -1,0 +1,167 @@
+// ArcaKV: In-memory Key-Value store with TTL expiration and atomic disk snapshots.
+
+import { HashMap, StringMap } from "std/collections"
+import { exists, mkdir_all, read, rename, write } from "std/fs"
+import { parent } from "std/path"
+import { find_from, len, parse_i64, starts_with, sub, to_string } from "std/string"
+import { unix_ms } from "std/time"
+
+export struct KvStore {
+    data: StringMap
+    exp: HashMap
+    snap_path: string
+}
+
+extend KvStore {
+    export fn open(snap_path: string) -> KvStore {
+        let store = KvStore {
+            data: StringMap.new(),
+            exp: HashMap.new(),
+            snap_path: snap_path
+        }
+        store.load_snapshot()
+        store
+    }
+
+    export fn is_expired(self, key: string, now: i64) -> bool {
+        if !self.data.contains(key) { return true }
+        if !self.exp.contains(key) { return false }
+        let exp_at = self.exp.get(key)
+        if exp_at > 0 && now >= exp_at {
+            self.data.remove(key)
+            self.exp.remove(key)
+            return true
+        }
+        false
+    }
+
+    export fn has_key(self, key: string) -> bool {
+        !self.is_expired(key, unix_ms())
+    }
+
+    export fn get_val(self, key: string) -> string {
+        if self.is_expired(key, unix_ms()) { return "" }
+        self.data.get(key)
+    }
+
+    export fn set_val(self, key: string, val: string, ttl_sec: i64) {
+        self.data.set(key, val)
+        if ttl_sec > 0 {
+            self.exp.insert(key, unix_ms() + ttl_sec * 1000)
+        } else {
+            let _rm = self.exp.remove(key)
+        }
+        self.save_snapshot()
+    }
+
+    export fn del_key(self, key: string) -> i64 {
+        if self.is_expired(key, unix_ms()) { return 0 }
+        self.data.remove(key)
+        self.exp.remove(key)
+        1
+    }
+
+    export fn incr_key(self, key: string) -> i64 {
+        let now = unix_ms()
+        let cur = if self.is_expired(key, now) { 0 } else { parse_i64(self.data.get(key)) }
+        let next = cur + 1
+        self.data.set(key, to_string(next))
+        self.save_snapshot()
+        next
+    }
+
+    export fn ttl_sec(self, key: string) -> i64 {
+        let now = unix_ms()
+        if self.is_expired(key, now) { return -2 }
+        if !self.exp.contains(key) { return -1 }
+        let exp_at = self.exp.get(key)
+        if exp_at <= 0 { return -1 }
+        let rem = (exp_at - now) / 1000
+        if rem < 0 { 0 } else { rem }
+    }
+
+    export fn live_count(self) -> i64 {
+        let now = unix_ms()
+        let mut live: i64 = 0
+        let total = self.data.len()
+        let mut i: i64 = 0
+        while i < total {
+            let k = self.data.key_at(i)
+            let exp_at = if self.exp.contains(k) { self.exp.get(k) } else { 0 }
+            if exp_at == 0 || exp_at > now {
+                live = live + 1
+            }
+            i = i + 1
+        }
+        live
+    }
+
+    export fn save_snapshot(self) -> i32 {
+        if self.snap_path == "" { return 0 }
+        let dir = parent(self.snap_path)
+        if dir != "" && dir != "." { mkdir_all(dir) }
+        let now = unix_ms()
+        let total = self.data.len()
+        let mut live: i64 = 0
+        let mut body = ""
+        let mut i: i64 = 0
+        while i < total {
+            let k = self.data.key_at(i)
+            let exp_at = if self.exp.contains(k) { self.exp.get(k) } else { 0 }
+            if exp_at == 0 || exp_at > now {
+                let v = self.data.val_at(i)
+                body = body + to_string(len(k)) + "\n" + k + "\n"
+                body = body + to_string(len(v)) + "\n" + v + "\n"
+                body = body + to_string(exp_at) + "\n"
+                live = live + 1
+            }
+            i = i + 1
+        }
+        let payload = "KV1\n" + to_string(live) + "\n" + body
+        let tmp = self.snap_path + ".tmp"
+        if write(tmp, payload) < 0 { return -1 }
+        rename(tmp, self.snap_path)
+    }
+
+    export fn load_snapshot(self) {
+        if self.snap_path == "" || !exists(self.snap_path) { return }
+        let raw = read(self.snap_path)
+        if !starts_with(raw, "KV1\n") { return }
+        let rlen = len(raw)
+        let mut pos: i64 = 4
+        let cnl = find_from(raw, "\n", pos)
+        if cnl < 0 { return }
+        let count = parse_i64(sub(raw, pos, cnl))
+        pos = cnl + 1
+        let now = unix_ms()
+        let mut idx: i64 = 0
+        while idx < count {
+            idx = idx + 1
+            let kl_nl = find_from(raw, "\n", pos)
+            if kl_nl < 0 { return }
+            let klen = parse_i64(sub(raw, pos, kl_nl))
+            pos = kl_nl + 1
+            if pos + klen + 1 > rlen { return }
+            let k = sub(raw, pos, pos + klen)
+            pos = pos + klen + 1
+
+            let vl_nl = find_from(raw, "\n", pos)
+            if vl_nl < 0 { return }
+            let vlen = parse_i64(sub(raw, pos, vl_nl))
+            pos = vl_nl + 1
+            if pos + vlen + 1 > rlen { return }
+            let v = sub(raw, pos, pos + vlen)
+            pos = pos + vlen + 1
+
+            let el_nl = find_from(raw, "\n", pos)
+            if el_nl < 0 { return }
+            let exp_at = parse_i64(sub(raw, pos, el_nl))
+            pos = el_nl + 1
+
+            if exp_at == 0 || exp_at > now {
+                self.data.set(k, v)
+                if exp_at > 0 { self.exp.insert(k, exp_at) }
+            }
+        }
+    }
+}

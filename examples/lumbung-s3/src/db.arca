@@ -1,0 +1,98 @@
+// LumbungS3: SQLite WAL schema initialization, auth verification, and helpers.
+
+import { get as env_get } from "std/env"
+import { mkdir_all } from "std/fs"
+import { escape as json_escape, get as json_get } from "std/json"
+import { find, find_from, len, parse_i64, sub, to_string } from "std/string"
+import { b64_decode, sha256_hex } from "arca-crypto"
+import { Database } from "arca-sqlite"
+import { Migrator } from "arca-sqlite/migrator"
+import { Transaction } from "arca-sqlite/tx"
+import { Context } from "arca-web/context"
+
+export fn env_or(name: string, fallback: string) -> string {
+    let v = env_get(name)
+    if v != "" { return v }
+    fallback
+}
+
+export fn jstr(s: string) -> string {
+    "\"" + json_escape(s) + "\""
+}
+
+export fn init_storage(db_path: string, storage_dir: string) -> Database ! string {
+    mkdir_all(storage_dir + "/blobs")
+    mkdir_all(storage_dir + "/multipart")
+    let db = Database.open(db_path)?
+    db.exec("PRAGMA foreign_keys=ON;")?
+    let m = Migrator.new(db)?
+    let schema = "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, salt TEXT NOT NULL, role TEXT DEFAULT 'user', status TEXT DEFAULT 'active', created_at TEXT DEFAULT (CURRENT_TIMESTAMP)); CREATE TABLE IF NOT EXISTS buckets (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, user_id TEXT, created_at TEXT DEFAULT (CURRENT_TIMESTAMP), visibility TEXT DEFAULT 'private', versioning TEXT DEFAULT 'disabled'); CREATE TABLE IF NOT EXISTS objects (id TEXT PRIMARY KEY, bucket_id TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE, key TEXT NOT NULL, size INTEGER NOT NULL, content_type TEXT, etag TEXT, hash TEXT NOT NULL, version_id TEXT, is_latest INTEGER DEFAULT 1, is_delete_marker INTEGER DEFAULT 0, created_at TEXT DEFAULT (CURRENT_TIMESTAMP), UNIQUE(bucket_id, key, version_id)); CREATE TABLE IF NOT EXISTS object_metadata (id INTEGER PRIMARY KEY AUTOINCREMENT, object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE, meta_key TEXT NOT NULL, meta_value TEXT NOT NULL, UNIQUE(object_id, meta_key)); CREATE TABLE IF NOT EXISTS object_tags (id INTEGER PRIMARY KEY AUTOINCREMENT, object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE, tag_key TEXT NOT NULL, tag_value TEXT NOT NULL, UNIQUE(object_id, tag_key)); CREATE TABLE IF NOT EXISTS lifecycle_rules (id TEXT PRIMARY KEY, bucket_id TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE, name TEXT NOT NULL, prefix TEXT DEFAULT '', status TEXT DEFAULT 'enabled', expiration_days INTEGER DEFAULT 0, noncurrent_expiration_days INTEGER DEFAULT 0, created_at TEXT DEFAULT (CURRENT_TIMESTAMP)); CREATE TABLE IF NOT EXISTS access_keys (id TEXT PRIMARY KEY, user_id TEXT, access_key TEXT NOT NULL UNIQUE, secret_key TEXT NOT NULL, status TEXT DEFAULT 'active', created_at TEXT DEFAULT (CURRENT_TIMESTAMP)); CREATE TABLE IF NOT EXISTS multipart_uploads (id TEXT PRIMARY KEY, bucket_id TEXT NOT NULL REFERENCES buckets(id) ON DELETE CASCADE, key TEXT NOT NULL, content_type TEXT, created_at TEXT DEFAULT (CURRENT_TIMESTAMP)); CREATE TABLE IF NOT EXISTS upload_parts (id INTEGER PRIMARY KEY AUTOINCREMENT, upload_id TEXT NOT NULL REFERENCES multipart_uploads(id) ON DELETE CASCADE, part_number INTEGER NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL, created_at TEXT DEFAULT (CURRENT_TIMESTAMP), UNIQUE(upload_id, part_number)); CREATE TABLE IF NOT EXISTS shares (id TEXT PRIMARY KEY, object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE, bucket_name TEXT NOT NULL, key TEXT NOT NULL, created_at TEXT DEFAULT (CURRENT_TIMESTAMP), expires_at TEXT); CREATE TABLE IF NOT EXISTS cors_rules (id TEXT PRIMARY KEY, bucket_id TEXT NOT NULL UNIQUE REFERENCES buckets(id) ON DELETE CASCADE, allowed_origins TEXT NOT NULL, allowed_methods TEXT NOT NULL, allowed_headers TEXT DEFAULT '*', max_age INTEGER DEFAULT 3600, created_at TEXT DEFAULT (CURRENT_TIMESTAMP));"
+    m.apply(1, "lumbung_initial_schema", schema)?
+    db
+}
+
+// Returns decoded user JSON if valid Bearer token, or "" if invalid
+export fn verify_auth_json(ctx: Context) -> string {
+    let auth = ctx.header("Authorization")
+    if len(auth) <= 7 { return "" }
+    let tok = sub(auth, 7, len(auth))
+    let dot = find(tok, ".")
+    if dot <= 0 { return "" }
+    let b64 = sub(tok, 0, dot)
+    let sig = sub(tok, dot + 1, len(tok))
+    if b64 == "" || sig == "" { return "" }
+    let secret = env_or("ADMIN_PASSWORD", "lumbungs3admin")
+    if sig != sha256_hex(b64 + secret) { return "" }
+    b64_decode(b64)
+}
+
+export fn sign_presign(bucket: string, key: string, exp_ms: i64) -> string {
+    let secret = env_or("SIGNING_SECRET", "lumbung-secret-key-123")
+    let data = bucket + "/" + key + "?expires=" + to_string(exp_ms)
+    sha256_hex(secret + ":" + data)
+}
+
+export fn upsert_object_kv(db: Database, is_meta: bool, oid: string, body: string) -> i32 ! string {
+    let tx = Transaction.begin(db)?
+    defer tx.auto_rollback()
+    let sql = if is_meta {
+        "INSERT INTO object_metadata (object_id, meta_key, meta_value) VALUES (?, ?, ?) ON CONFLICT(object_id, meta_key) DO UPDATE SET meta_value=excluded.meta_value"
+    } else {
+        "INSERT INTO object_tags (object_id, tag_key, tag_value) VALUES (?, ?, ?) ON CONFLICT(object_id, tag_key) DO UPDATE SET tag_value=excluded.tag_value"
+    }
+    let k_single = json_get(body, "key")
+    let v_single = json_get(body, "value")
+    if k_single != "" {
+        let st = db.prepare(sql)?
+        st.bind_str(1, oid)
+        st.bind_str(2, k_single)
+        st.bind_str(3, v_single)
+        st.exec()?
+        tx.commit()?
+        return 1
+    }
+    let blen = len(body)
+    let mut pos: i64 = 0
+    let mut count = 0
+    while pos < blen {
+        let q1 = find_from(body, "\"", pos)
+        if q1 < 0 { break }
+        let q2 = find_from(body, "\"", q1 + 1)
+        if q2 < 0 { break }
+        let k = sub(body, q1 + 1, q2)
+        let q3 = find_from(body, "\"", q2 + 1)
+        if q3 < 0 { break }
+        let q4 = find_from(body, "\"", q3 + 1)
+        if q4 < 0 { break }
+        let v = sub(body, q3 + 1, q4)
+        let st = db.prepare(sql)?
+        st.bind_str(1, oid)
+        st.bind_str(2, k)
+        st.bind_str(3, v)
+        st.exec()?
+        count = count + 1
+        pos = q4 + 1
+    }
+    tx.commit()?
+    count
+}

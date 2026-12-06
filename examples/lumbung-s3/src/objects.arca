@@ -1,0 +1,265 @@
+// LumbungS3: Object CRUD, Multipart Upload, Presigned URLs, Metadata, Tagging & Versioning.
+
+import { mkdir_all } from "std/fs"
+import { get as json_get } from "std/json"
+import { ends_with, len, parse_i64, parse_int, slice, split, sub, to_string } from "std/string"
+import { unix_ms } from "std/time"
+import { sha256_file_hex, sha256_hex, uuid_v4 } from "arca-crypto"
+import { Database } from "arca-sqlite"
+import { Context } from "arca-web/context"
+import { JsonBuilder, url_decode } from "arca-web/json"
+import { concat_files } from "arca-web/mime"
+import { jstr, sign_presign, upsert_object_kv, verify_auth_json } from "./db"
+
+fn find_latest_object_id(db: Database, bid: string, key: string) -> string ! string {
+    let st = db.prepare("SELECT id FROM objects WHERE bucket_id = ? AND key = ? AND is_latest = 1 LIMIT 1")?
+    st.bind_str(1, bid)
+    st.bind_str(2, key)
+    let mut oid = ""
+    if st.next_row() { oid = st.row().get_str(0) }
+    st.finalize()
+    oid
+}
+
+fn handle_object_attr(db: Database, ctx: Context, bid: string, key: string, is_meta: bool) -> i32 ! string {
+    if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+    let rkey = if is_meta { sub(key, 0, len(key) - 9) } else { sub(key, 0, len(key) - 8) }
+    let oid = find_latest_object_id(db, bid, rkey)?
+    if oid == "" { return ctx.reply_err(404, "Object not found") }
+
+    if ctx.method() == "GET" {
+        let sql = if is_meta {
+            "SELECT meta_key, meta_value FROM object_metadata WHERE object_id = ? ORDER BY id ASC"
+        } else {
+            "SELECT tag_key, tag_value FROM object_tags WHERE object_id = ? ORDER BY id ASC"
+        }
+        let st = db.prepare(sql)?
+        st.bind_str(1, oid)
+        let jb = JsonBuilder.begin()
+        while st.next_row() {
+            let r = st.row()
+            jb.str(r.get_str(0), r.get_str(1))
+        }
+        st.finalize()
+        return ctx.reply_json(200, jb.build())
+    }
+    upsert_object_kv(db, is_meta, oid, ctx.body())?
+    ctx.reply_json(200, "{\"status\":\"updated\"}")
+}
+
+fn handle_object_versions(db: Database, ctx: Context, bid: string, key: string) -> i32 ! string {
+    if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+    let rkey = sub(key, 0, len(key) - 9)
+    let st = db.prepare("SELECT id, COALESCE(version_id,''), size, COALESCE(etag,''), is_latest FROM objects WHERE bucket_id = ? AND key = ? ORDER BY rowid DESC")?
+    st.bind_str(1, bid)
+    st.bind_str(2, rkey)
+    let mut out = "{\"versions\":["
+    let mut first = true
+    while st.next_row() {
+        let r = st.row()
+        if !first { out = out + "," }
+        first = false
+        let jb = JsonBuilder.begin()
+        jb.str("id", r.get_str(0))
+        jb.str("versionId", r.get_str(1))
+        jb.num("size", r.get_i64(2))
+        jb.str("etag", r.get_str(3))
+        jb.flag("isLatest", r.get_i64(4) == 1)
+        out = out + jb.build()
+    }
+    st.finalize()
+    ctx.reply_json(200, out + "]}")
+}
+
+fn handle_multipart_post(db: Database, ctx: Context, bid: string, bname: string, key: string, storage_dir: string) -> i32 ! string {
+    if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+    let up_id = ctx.query("uploadId")
+    if up_id == "" {
+        let new_up = uuid_v4()
+        let mst = db.prepare("INSERT INTO multipart_uploads (id, bucket_id, key, content_type) VALUES (?, ?, ?, 'application/octet-stream')")?
+        mst.bind_str(1, new_up)
+        mst.bind_str(2, bid)
+        mst.bind_str(3, key)
+        mst.exec()?
+        mkdir_all(storage_dir + "/multipart/" + new_up)
+        return ctx.reply_json(200, "{\"uploadId\":" + jstr(new_up) + "}")
+    }
+
+    let pst = db.prepare("SELECT part_number FROM upload_parts WHERE upload_id = ? ORDER BY part_number ASC")?
+    pst.bind_str(1, up_id)
+    let mut paths = ""
+    while pst.next_row() {
+        let pnum = pst.row().get_i64(0)
+        paths = paths + storage_dir + "/multipart/" + up_id + "/" + to_string(pnum) + "\n"
+    }
+    pst.finalize()
+
+    let shash = sha256_hex(bname + "/" + key)
+    let bpath = storage_dir + "/blobs/" + shash
+    let total_sz = concat_files(paths, bpath)
+    let etag = sha256_file_hex(bpath)
+
+    let dst = db.prepare("UPDATE objects SET is_latest = 0 WHERE bucket_id = ? AND key = ?")?
+    dst.bind_str(1, bid)
+    dst.bind_str(2, key)
+    dst.exec()?
+
+    let ist = db.prepare("INSERT INTO objects (id, bucket_id, key, size, content_type, etag, hash, is_latest, is_delete_marker) VALUES (?, ?, ?, ?, 'application/octet-stream', ?, ?, 1, 0)")?
+    ist.bind_str(1, uuid_v4())
+    ist.bind_str(2, bid)
+    ist.bind_str(3, key)
+    ist.bind_i64(4, total_sz)
+    ist.bind_str(5, etag)
+    ist.bind_str(6, shash)
+    ist.exec()?
+
+    let mst = db.prepare("DELETE FROM multipart_uploads WHERE id = ?")?
+    mst.bind_str(1, up_id)
+    mst.exec()?
+    ctx.reply_json(200, "{\"status\":\"completed\",\"etag\":" + jstr(etag) + "}")
+}
+
+fn handle_object_put(db: Database, ctx: Context, bid: string, bname: string, bver: string, key: string, storage_dir: string) -> i32 ! string {
+    if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+    let up_id = ctx.query("uploadId")
+    let pnum_str = ctx.query("partNumber")
+    if up_id != "" && pnum_str != "" {
+        let ppath = storage_dir + "/multipart/" + up_id + "/" + pnum_str
+        let psz = ctx.save_body(ppath)
+        let petag = sha256_file_hex(ppath)
+        let pst = db.prepare("INSERT INTO upload_parts (upload_id, part_number, etag, size, hash) VALUES (?, ?, ?, ?, ?) ON CONFLICT(upload_id, part_number) DO UPDATE SET etag=excluded.etag, size=excluded.size")?
+        pst.bind_str(1, up_id)
+        pst.bind_i64(2, parse_int(pnum_str))
+        pst.bind_str(3, petag)
+        pst.bind_i64(4, psz)
+        pst.bind_str(5, petag)
+        pst.exec()?
+        return ctx.reply_json(200, "{\"status\":\"part_uploaded\"}")
+    }
+
+    let ver_id = if bver == "enabled" { uuid_v4() } else { "" }
+    let shash = sha256_hex(bname + "/" + key + ver_id)
+    let bpath = storage_dir + "/blobs/" + shash
+    let sz = ctx.save_body(bpath)
+    let etag = sha256_file_hex(bpath)
+
+    if bver == "enabled" {
+        let ust = db.prepare("UPDATE objects SET is_latest = 0 WHERE bucket_id = ? AND key = ?")?
+        ust.bind_str(1, bid)
+        ust.bind_str(2, key)
+        ust.exec()?
+    } else {
+        let dst = db.prepare("DELETE FROM objects WHERE bucket_id = ? AND key = ? AND version_id IS NULL")?
+        dst.bind_str(1, bid)
+        dst.bind_str(2, key)
+        dst.exec()?
+    }
+
+    let ist = db.prepare("INSERT INTO objects (id, bucket_id, key, size, content_type, etag, hash, version_id, is_latest, is_delete_marker) VALUES (?, ?, ?, ?, 'application/octet-stream', ?, ?, ?, 1, 0)")?
+    ist.bind_str(1, uuid_v4())
+    ist.bind_str(2, bid)
+    ist.bind_str(3, key)
+    ist.bind_i64(4, sz)
+    ist.bind_str(5, etag)
+    ist.bind_str(6, shash)
+    ist.bind_str(7, ver_id)
+    ist.exec()?
+    ctx.reply_json(200, "{\"status\":\"uploaded\",\"etag\":" + jstr(etag) + "}")
+}
+
+fn handle_object_get(db: Database, ctx: Context, bid: string, bname: string, bvis: string, key: string, storage_dir: string) -> i32 ! string {
+    if bvis != "public" {
+        let exp = ctx.query("expires")
+        let sig = ctx.query("signature")
+        if exp == "" && sig == "" {
+            if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Presigned URL required") }
+        } else {
+            if exp == "" || sig == "" { return ctx.reply_err(403, "Invalid presigned URL") }
+            let exp_ms = parse_i64(exp)
+            if exp_ms < unix_ms() { return ctx.reply_err(403, "Presigned URL expired") }
+            if sig != sign_presign(bname, key, exp_ms) {
+                return ctx.reply_err(403, "Invalid presigned signature")
+            }
+        }
+    }
+    let st = db.prepare("SELECT hash, content_type FROM objects WHERE bucket_id = ? AND key = ? AND is_latest = 1 AND is_delete_marker = 0 LIMIT 1")?
+    st.bind_str(1, bid)
+    st.bind_str(2, key)
+    if !st.next_row() {
+        st.finalize()
+        return ctx.reply_err(404, "Object not found")
+    }
+    let r = st.row()
+    let ohash = r.get_str(0)
+    let oct = r.get_str(1)
+    st.finalize()
+    ctx.reply_file(200, oct, "", storage_dir + "/blobs/" + ohash)
+}
+
+export fn handle_objects(db: Database, ctx: Context, storage_dir: string) -> i32 ! string {
+    let sub_p = slice(ctx.path(), 9)
+    let bname = split(sub_p, "/", 0)
+    let method = ctx.method()
+
+    let bst = db.prepare("SELECT id, visibility, versioning FROM buckets WHERE name = ? LIMIT 1")?
+    bst.bind_str(1, bname)
+    if !bst.next_row() {
+        bst.finalize()
+        return ctx.reply_err(404, "Bucket not found")
+    }
+    let br = bst.row()
+    let bid = br.get_str(0)
+    let bvis = br.get_str(1)
+    let bver = br.get_str(2)
+    bst.finalize()
+
+    if len(sub_p) <= len(bname) {
+        if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+        let st = db.prepare("SELECT id, key, size FROM objects WHERE bucket_id = ? AND is_latest = 1 AND is_delete_marker = 0 ORDER BY created_at DESC")?
+        st.bind_str(1, bid)
+        let mut out = "["
+        let mut first = true
+        while st.next_row() {
+            let r = st.row()
+            if !first { out = out + "," }
+            first = false
+            let jb = JsonBuilder.begin()
+            jb.str("id", r.get_str(0))
+            jb.str("key", r.get_str(1))
+            jb.num("size", r.get_i64(2))
+            out = out + jb.build()
+        }
+        st.finalize()
+        return ctx.reply_json(200, out + "]")
+    }
+
+    let key = url_decode(slice(sub_p, len(bname) + 1))
+    if method == "POST" && ends_with(key, "/presign") {
+        if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+        let rkey = sub(key, 0, len(key) - 8)
+        if bvis == "public" {
+            return ctx.reply_json(200, "{\"url\":\"http://localhost:9000/objects/" + bname + "/" + rkey + "\",\"isPublic\":true}")
+        }
+        let exp_raw = json_get(ctx.body(), "expires")
+        let exp_sec = if exp_raw != "" { parse_i64(exp_raw) } else { 3600 }
+        let exp_ms = unix_ms() + exp_sec * 1000
+        let sig = sign_presign(bname, rkey, exp_ms)
+        let url = "http://localhost:9000/objects/" + bname + "/" + rkey + "?expires=" + to_string(exp_ms) + "&signature=" + sig
+        return ctx.reply_json(200, "{\"url\":" + jstr(url) + ",\"isPublic\":false}")
+    }
+    if ends_with(key, "/metadata") { return handle_object_attr(db, ctx, bid, key, true) }
+    if ends_with(key, "/tagging") { return handle_object_attr(db, ctx, bid, key, false) }
+    if method == "GET" && ends_with(key, "/versions") { return handle_object_versions(db, ctx, bid, key) }
+    if method == "POST" { return handle_multipart_post(db, ctx, bid, bname, key, storage_dir) }
+    if method == "PUT" { return handle_object_put(db, ctx, bid, bname, bver, key, storage_dir) }
+    if method == "GET" { return handle_object_get(db, ctx, bid, bname, bvis, key, storage_dir) }
+    if method == "DELETE" {
+        if verify_auth_json(ctx) == "" { return ctx.reply_err(401, "Unauthorized") }
+        let dst = db.prepare("DELETE FROM objects WHERE bucket_id = ? AND key = ?")?
+        dst.bind_str(1, bid)
+        dst.bind_str(2, key)
+        dst.exec()?
+        return ctx.reply_json(200, "{\"status\":\"deleted\"}")
+    }
+    ctx.reply_method_not_allowed()
+}

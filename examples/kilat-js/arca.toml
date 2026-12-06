@@ -6,4 +6,4 @@ edition = "2026"
 
 [dependencies]
 arca-web = { path = "../../../libs/arca-web" }
-arca-crypto = { git = "https://github.com/ProjectArca/arca-crypto.git", branch = "main" }
+arca-crypto = { path = "../../../libs/arca-crypto" }

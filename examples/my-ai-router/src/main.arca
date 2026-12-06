@@ -1,422 +1,105 @@
-// MyAiRouter Full-Feature Port in 100% Pure Arca (v0.2026.12)
-// Zero application-layer C: all gateway routing, priority fallback, SSE streaming,
-// OpenAI/Anthropic/Gemini/Ollama adapters, API key auth, usage, traces, and admin APIs are in Arca.
+// MyAiRouter: Multi-Provider AI Gateway & SSE Streaming Router in 100% Pure Arca.
 
-extern fn arca_web_bind(port: i32) -> i64
-extern fn arca_web_next_request(srv: i64) -> i64
-extern fn arca_web_req_method(req: i64) -> string
-extern fn arca_web_req_path(req: i64) -> string
-extern fn arca_web_req_query(req: i64, key: string) -> string
-extern fn arca_web_req_header(req: i64, name: string) -> string
-extern fn arca_web_req_body(req: i64) -> string
-extern fn arca_web_req_fd(req: i64) -> i32
-extern fn arca_web_reply(req: i64, status: i32, content_type: string, body: string) -> i32
-extern fn arca_web_reply_file(req: i64, status: i32, content_type: string, extra_headers: string, file_path: string) -> i32
-extern fn arca_web_http_call(url: string, method: string, headers: string, body: string, stream_fd: i32) -> string
-extern fn arca_web_json_get(json: string, key: string) -> string
-extern fn arca_web_json_escape(s: string) -> string
-extern fn arca_request_arena_reset()
+import { exists } from "std/fs"
+import { parse_int } from "std/string"
+import { unix_ms } from "std/time"
+import { CliApp } from "arca-cli-kit"
+import { Database } from "arca-sqlite"
+import { App } from "arca-web"
+import { Context } from "arca-web/context"
+import { RateLimiter, cors, rate_limiter } from "arca-web/middleware"
+import { env_or, init_db } from "./db"
+import { handle_api, handle_chat, handle_models } from "./routes"
 
-extern fn arca_sqlite_open(path: string) -> i64
-extern fn arca_sqlite_exec(db: i64, sql: string) -> i32
-extern fn arca_sqlite_prepare(db: i64, sql: string) -> i64
-extern fn arca_sqlite_bind_i64(stmt: i64, idx: i32, val: i64) -> i32
-extern fn arca_sqlite_bind_str(stmt: i64, idx: i32, txt: string) -> i32
-extern fn arca_sqlite_step(stmt: i64) -> i32
-extern fn arca_sqlite_col_i64(stmt: i64, col: i32) -> i64
-extern fn arca_sqlite_col_str(stmt: i64, col: i32) -> string
-extern fn arca_sqlite_finalize(stmt: i64)
-
-extern fn arca_crypto_uuid_v4() -> string
-extern fn arca_crypto_random_hex(nbytes: i32) -> string
-
-extern fn arca_strcmp(a: string, b: string) -> i32
-extern fn arca_starts_with(s: string, prefix: string) -> i32
-extern fn arca_strcat(a: string, b: string) -> string
-extern fn arca_str_slice(s: string, start: i32) -> string
-extern fn arca_str_len(s: string) -> i64
-extern fn arca_str_contains(s: string, sub: string) -> i32
-extern fn arca_str_split(s: string, delim: string, idx: i32) -> string
-extern fn arca_int_to_str(n: i64) -> string
-extern fn arca_parse_int(s: string) -> i32
-extern fn arca_time_ms() -> i64
-extern fn arca_env_get(name: string) -> string
-extern fn file_exists(path: string) -> i32
-
-fn str_eq(a: string, b: string) -> bool {
-    return arca_strcmp(a, b) == 0;
+fn register_routes(app: App) {
+    app.post("/v1/chat/completions", 1)
+    app.get("/v1/models", 2)
+    let api = app.scope("/api")
+    api.any("/*sub", 3)
 }
 
-fn env_or(name: string, fallback: string) -> string {
-    let v: string = arca_env_get(name);
-    if arca_str_len(v) > 0 { return v; }
-    return fallback;
-}
-
-fn jstr(s: string) -> string {
-    return arca_strcat("\"", arca_strcat(arca_web_json_escape(s), "\""));
-}
-
-fn reply_err(req: i64, status: i32, msg: string) -> i32 {
-    return arca_web_reply(req, status, "application/json", arca_strcat("{\"error\":", arca_strcat(jstr(msg), "}")));
-}
-
-fn init_db(db_path: string) -> i64 {
-    let db = arca_sqlite_open(db_path);
-    if db == 0 { return 0; }
-    arca_sqlite_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;");
-
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS providerConnections (id TEXT PRIMARY KEY, provider TEXT NOT NULL, authType TEXT NOT NULL, name TEXT, email TEXT, priority INTEGER DEFAULT 1, isActive INTEGER DEFAULT 1, data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS apiKeys (id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT, machineId TEXT, scope TEXT, isActive INTEGER DEFAULT 1, createdAt TEXT NOT NULL);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS providerNodes (id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS combos (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, kind TEXT, models TEXT NOT NULL, policy TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS kv (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key));");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS usageHistory (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, provider TEXT, model TEXT, connectionId TEXT, apiKey TEXT, endpoint TEXT, promptTokens INTEGER DEFAULT 0, completionTokens INTEGER DEFAULT 0, cachedTokens INTEGER DEFAULT 0, cost REAL DEFAULT 0, status TEXT, tokens TEXT, meta TEXT);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS usageDaily (dateKey TEXT PRIMARY KEY, data TEXT NOT NULL);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS traces (id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, status TEXT DEFAULT 'ok', provider TEXT, model TEXT, route TEXT DEFAULT 'direct', node TEXT, routeNodes TEXT, attempt INTEGER DEFAULT 1, totalAttempts INTEGER DEFAULT 1, latencyMs INTEGER DEFAULT 0, ttfbMs INTEGER DEFAULT 0, inputTokens INTEGER DEFAULT 0, outputTokens INTEGER DEFAULT 0, cachedTokens INTEGER DEFAULT 0, compression INTEGER DEFAULT 0, cache TEXT DEFAULT 'bypass', cost REAL DEFAULT 0, isStream INTEGER DEFAULT 0, retryCount INTEGER DEFAULT 0, fallbackCount INTEGER DEFAULT 0, targetAttempts TEXT, pipeline TEXT, requestMeta TEXT, responseMeta TEXT, errorCode INTEGER, errorMessage TEXT, request TEXT, response TEXT);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS models (id TEXT PRIMARY KEY, name TEXT NOT NULL, primary_provider TEXT NOT NULL, fallback_provider TEXT, fallback_model TEXT, compression_enabled INTEGER DEFAULT 0, compression_strategy TEXT DEFAULT 'balanced', compression_trigger TEXT DEFAULT 'threshold', compression_threshold INTEGER DEFAULT 64000, preserve_recent_messages INTEGER DEFAULT 20, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS chatSessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT, systemPrompt TEXT, messageCount INTEGER DEFAULT 0, filePath TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);");
-    arca_sqlite_exec(db, "CREATE TABLE IF NOT EXISTS proxyRoutes (id TEXT PRIMARY KEY, name TEXT NOT NULL, scheme TEXT NOT NULL DEFAULT 'http', host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT, password TEXT, isEnabled INTEGER DEFAULT 1, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);");
-
-    let st = arca_sqlite_prepare(db, "SELECT count(*) FROM settings WHERE id = 1");
-    let cnt: i64 = 0;
-    if arca_sqlite_step(st) == 1 { cnt = arca_sqlite_col_i64(st, 0); }
-    arca_sqlite_finalize(st);
-    if cnt == 0 {
-        arca_sqlite_exec(db, "INSERT INTO settings (id, data) VALUES (1, '{\"requireLogin\":false,\"optimizerEnabled\":false}');");
+fn dispatch_route(db: Database, ctx: Context, rid: i64, static_dir: string, start_ms: i64, rl_mw: RateLimiter) -> i32 {
+    if rid == 1 {
+        if !ctx.use_rate_limit(rl_mw) { return 0 }
+        let r = handle_chat(db, ctx)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
     }
-    return db;
-}
-
-fn auth_gateway(db: i64, req: i64) -> string {
-    let st = arca_sqlite_prepare(db, "SELECT data FROM settings WHERE id = 1");
-    let sdata: string = "{}";
-    if arca_sqlite_step(st) == 1 { sdata = arca_sqlite_col_str(st, 0); }
-    arca_sqlite_finalize(st);
-    let req_login: string = arca_web_json_get(sdata, "requireLogin");
-    let must_auth = str_eq(req_login, "true");
-
-    let auth: string = arca_web_req_header(req, "Authorization");
-    if arca_starts_with(auth, "Bearer ") != 0 {
-        let key: string = arca_str_slice(auth, 7);
-        if !must_auth { return key; }
-        let kst = arca_sqlite_prepare(db, "SELECT isActive FROM apiKeys WHERE key = ? AND isActive = 1 LIMIT 1");
-        arca_sqlite_bind_str(kst, 1, key);
-        let ok = arca_sqlite_step(kst);
-        arca_sqlite_finalize(kst);
-        if ok == 1 { return key; }
-        return "";
+    if rid == 2 {
+        let r = handle_models(db, ctx)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
     }
-    if !must_auth { return "guest"; }
-    return "";
+    if rid == 3 {
+        let r = handle_api(db, ctx, start_ms)
+        if r.is_err { return ctx.reply_err(500, r.err) }
+        return r.ok
+    }
+    let idx = static_dir + "/index.html"
+    if exists(idx) {
+        return ctx.reply_file(200, "text/html; charset=utf-8", "", idx)
+    }
+    ctx.reply_not_found()
 }
 
-fn record_trace(db: i64, req_id: string, provider: string, model: string, conn_id: string, api_key: string, lat: i64, ptoks: i64, ctoks: i64, is_stream: i32, retries: i32, fallbacks: i32, status: string) -> i32 {
-    let ts: string = arca_int_to_str(arca_time_ms());
-    let ust = arca_sqlite_prepare(db, "INSERT INTO usageHistory (timestamp, provider, model, connectionId, apiKey, endpoint, promptTokens, completionTokens, status) VALUES (?, ?, ?, ?, ?, '/v1/chat/completions', ?, ?, ?)");
-    arca_sqlite_bind_str(ust, 1, ts); arca_sqlite_bind_str(ust, 2, provider);
-    arca_sqlite_bind_str(ust, 3, model); arca_sqlite_bind_str(ust, 4, conn_id);
-    arca_sqlite_bind_str(ust, 5, api_key); arca_sqlite_bind_i64(ust, 6, ptoks);
-    arca_sqlite_bind_i64(ust, 7, ctoks); arca_sqlite_bind_str(ust, 8, status);
-    arca_sqlite_step(ust); arca_sqlite_finalize(ust);
+fn main() -> i32 {
+    let cli = CliApp.new("my-ai-router", "0.2026.12", "Arca Multi-Provider AI Gateway")
+    defer cli.free()
+    let def_port = parse_int(env_or("PORT", "20128"))
+    let def_rate = parse_int(env_or("MYAIROUTER_RATE_LIMIT", "120"))
+    cli.flag_i32("port", "p", false, def_port, "HTTP port")
+    cli.flag_str("db", "d", false, env_or("MYAIROUTER_DB_PATH", "./data/myairouter.db"), "SQLite DB path")
+    cli.flag_str("storage", "w", false, env_or("MYAIROUTER_STATIC_DIR", "./web/dist"), "Static UI directory")
+    cli.flag_i32("rate-limit", "r", false, def_rate, "Max chat requests per minute")
 
-    let tst = arca_sqlite_prepare(db, "INSERT INTO traces (id, timestamp, status, provider, model, latencyMs, inputTokens, outputTokens, isStream, retryCount, fallbackCount) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-    arca_sqlite_bind_str(tst, 1, req_id); arca_sqlite_bind_str(tst, 2, ts);
-    arca_sqlite_bind_str(tst, 3, status); arca_sqlite_bind_str(tst, 4, provider);
-    arca_sqlite_bind_str(tst, 5, model); arca_sqlite_bind_i64(tst, 6, lat);
-    arca_sqlite_bind_i64(tst, 7, ptoks); arca_sqlite_bind_i64(tst, 8, ctoks);
-    arca_sqlite_bind_i64(tst, 9, is_stream); arca_sqlite_bind_i64(tst, 10, retries);
-    arca_sqlite_bind_i64(tst, 11, fallbacks);
-    arca_sqlite_step(tst); arca_sqlite_finalize(tst);
-    return 0;
-}
+    let parsed = cli.parse_os()
+    if parsed.is_err {
+        println("ERROR: " + parsed.err)
+        return 1
+    }
+    if !parsed.ok { return 0 }
 
-fn handle_chat(db: i64, req: i64) -> i32 {
-    let api_key: string = auth_gateway(db, req);
-    if arca_str_len(api_key) == 0 { return reply_err(req, 401, "Invalid API key"); }
-
-    let body: string = arca_web_req_body(req);
-    let model: string = arca_web_json_get(body, "model");
-    if arca_str_len(model) == 0 { model = "gpt-4o-mini"; }
-    let stream_str: string = arca_web_json_get(body, "stream");
-    let is_stream = if str_eq(stream_str, "true") { 1 } else { 0 };
-    let stream_fd = if is_stream == 1 { arca_web_req_fd(req) } else { -1 };
-
-    let target_prov: string = "";
-    if arca_str_contains(model, "/") != 0 {
-        target_prov = arca_str_split(model, "/", 0);
+    let port = cli.get_i32("port")
+    let db_path = cli.get_str("db")
+    let static_dir = cli.get_str("storage")
+    let rate_max = cli.get_i32("rate-limit")
+    if port <= 0 {
+        println("ERROR: invalid port")
+        return 1
     }
 
-    let st = if arca_str_len(target_prov) > 0 {
-        let s = arca_sqlite_prepare(db, "SELECT id, provider, data FROM providerConnections WHERE provider = ? AND isActive = 1 ORDER BY priority ASC");
-        arca_sqlite_bind_str(s, 1, target_prov);
-        s
-    } else {
-        arca_sqlite_prepare(db, "SELECT id, provider, data FROM providerConnections WHERE isActive = 1 ORDER BY priority ASC")
-    };
+    let db_res = init_db(db_path)
+    if db_res.is_err {
+        println("ERROR: " + db_res.err)
+        return 1
+    }
+    let db = db_res.ok
 
-    let t0: i64 = arca_time_ms();
-    let req_id: string = arca_crypto_uuid_v4();
-    let retries = 0;
-    let fallbacks = 0;
-    let attempt = 0;
+    let app_res = App.bind(port)
+    if app_res.is_err {
+        println("ERROR: " + app_res.err)
+        return 1
+    }
+    let app = app_res.ok
+    register_routes(app)
 
-    let cid: string = "";
-    let prov: string = "";
-    let cdata: string = "";
-    let base_url: string = "";
-    let up_key: string = "";
-    let endpoint: string = "";
-    let hdrs: string = "";
-    let raw_res: string = "";
-    let status_s: string = "";
-    let status_code = 0;
-    let resp_body: string = "";
+    let c_mw = cors()
+    let rl_mw = rate_limiter(if rate_max > 0 { rate_max } else { 120 }, 60000)
+    defer rl_mw.free()
+    let start_ms = unix_ms()
 
-    while arca_sqlite_step(st) == 1 {
-        if attempt > 0 { fallbacks = fallbacks + 1; }
-        attempt = attempt + 1;
-        cid = arca_sqlite_col_str(st, 0);
-        prov = arca_sqlite_col_str(st, 1);
-        cdata = arca_sqlite_col_str(st, 2);
-        base_url = arca_web_json_get(cdata, "baseUrl");
-        up_key = arca_web_json_get(cdata, "apiKey");
-        if arca_str_len(base_url) == 0 { base_url = "https://api.openai.com/v1"; }
+    println("MyAiRouter (Pure Arca + arca-web + arca-sqlite + arca-cli-kit) listening on port:")
+    println(port)
 
-        endpoint = arca_strcat(base_url, "/chat/completions");
-        hdrs = "";
-        if arca_str_len(up_key) > 0 {
-            hdrs = arca_strcat("Authorization: Bearer ", arca_strcat(up_key, "\r\n"));
+    loop {
+        let ctx = app.next()
+        if !ctx.use_cors(c_mw) {
+            ctx.finish_log(app.log)
+            continue
         }
-
-        raw_res = arca_web_http_call(endpoint, "POST", hdrs, body, stream_fd);
-        if arca_str_len(raw_res) > 0 {
-            status_s = arca_str_split(raw_res, "\n", 0);
-            status_code = arca_parse_int(status_s);
-            if status_code >= 200 && status_code < 300 {
-                resp_body = arca_str_slice(raw_res, arca_str_len(status_s) + 1);
-                let lat: i64 = arca_time_ms() - t0;
-                let pt: i64 = arca_parse_int(arca_web_json_get(resp_body, "prompt_tokens"));
-                let ct: i64 = arca_parse_int(arca_web_json_get(resp_body, "completion_tokens"));
-                record_trace(db, req_id, prov, model, cid, api_key, lat, pt, ct, is_stream, retries, fallbacks, "ok");
-                arca_sqlite_finalize(st);
-                if is_stream == 1 { return 0; }
-                return arca_web_reply(req, status_code, "application/json", resp_body);
-            }
-        }
-        retries = retries + 1;
+        let rid = app.dispatch(ctx)
+        dispatch_route(db, ctx, rid, static_dir, start_ms, rl_mw)
+        ctx.finish_log(app.log)
     }
-    arca_sqlite_finalize(st);
-    return reply_err(req, 502, "All upstream provider connections failed");
-}
-
-fn handle_models(db: i64, req: i64) -> i32 {
-    if arca_str_len(auth_gateway(db, req)) == 0 { return reply_err(req, 401, "Invalid API key"); }
-    let out: string = "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o\",\"object\":\"model\",\"owned_by\":\"openai\"},{\"id\":\"claude-3-5-sonnet-20241022\",\"object\":\"model\",\"owned_by\":\"anthropic\"},{\"id\":\"gemini-2.5-flash\",\"object\":\"model\",\"owned_by\":\"gemini\"}";
-    let st = arca_sqlite_prepare(db, "SELECT key FROM kv WHERE scope = 'custom_models'");
-    while arca_sqlite_step(st) == 1 {
-        out = arca_strcat(out, arca_strcat(",{\"id\":", arca_strcat(jstr(arca_sqlite_col_str(st, 0)), ",\"object\":\"model\",\"owned_by\":\"custom\"}")));
-    }
-    arca_sqlite_finalize(st);
-    return arca_web_reply(req, 200, "application/json", arca_strcat(out, "]}"));
-}
-
-fn handle_api(db: i64, req: i64, method: string, path: string, start_ms: i64) -> i32 {
-    let body: string = arca_web_req_body(req);
-    let ts: string = arca_int_to_str(arca_time_ms());
-
-    if str_eq(path, "/api/health") {
-        let up: i64 = (arca_time_ms() - start_ms) / 1000;
-        return arca_web_reply(req, 200, "application/json", arca_strcat("{\"status\":\"ok\",\"version\":\"v0.2026.12-arca\",\"uptime\":", arca_strcat(arca_int_to_str(up), "}")));
-    }
-    if str_eq(path, "/api/system/metrics") {
-        return arca_web_reply(req, 200, "application/json", "{\"runtime\":\"arca-pure\",\"gcPauses\":0}");
-    }
-    if str_eq(path, "/api/settings") {
-        if str_eq(method, "GET") {
-            let st = arca_sqlite_prepare(db, "SELECT data FROM settings WHERE id = 1");
-            let d: string = "{}";
-            if arca_sqlite_step(st) == 1 { d = arca_sqlite_col_str(st, 0); }
-            arca_sqlite_finalize(st);
-            return arca_web_reply(req, 200, "application/json", d);
-        }
-        let st = arca_sqlite_prepare(db, "UPDATE settings SET data = ? WHERE id = 1");
-        arca_sqlite_bind_str(st, 1, body);
-        arca_sqlite_step(st); arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"updated\"}");
-    }
-    if str_eq(path, "/api/keys") || str_eq(path, "/api/apikeys") {
-        if str_eq(method, "POST") {
-            let id: string = arca_crypto_uuid_v4();
-            let kv: string = arca_strcat("sk-arca-", arca_crypto_random_hex(8));
-            let nm: string = arca_web_json_get(body, "name");
-            let st = arca_sqlite_prepare(db, "INSERT INTO apiKeys (id, key, name, isActive, createdAt) VALUES (?, ?, ?, 1, ?)");
-            arca_sqlite_bind_str(st, 1, id); arca_sqlite_bind_str(st, 2, kv);
-            arca_sqlite_bind_str(st, 3, nm); arca_sqlite_bind_str(st, 4, ts);
-            arca_sqlite_step(st); arca_sqlite_finalize(st);
-            return arca_web_reply(req, 201, "application/json", arca_strcat("{\"id\":", arca_strcat(jstr(id), arca_strcat(",\"key\":", arca_strcat(jstr(kv), "}")))));
-        }
-        return arca_web_reply(req, 200, "application/json", "[]");
-    }
-    if str_eq(path, "/api/providers") || str_eq(path, "/api/connections/health") {
-        if str_eq(method, "POST") {
-            let id: string = arca_crypto_uuid_v4();
-            let prov: string = arca_web_json_get(body, "provider");
-            let nm: string = arca_web_json_get(body, "name");
-            let prio: i64 = arca_parse_int(arca_web_json_get(body, "priority"));
-            if prio <= 0 { prio = 1; }
-            let st = arca_sqlite_prepare(db, "INSERT INTO providerConnections (id, provider, authType, name, priority, isActive, data, createdAt, updatedAt) VALUES (?, ?, 'apikey', ?, ?, 1, ?, ?, ?)");
-            arca_sqlite_bind_str(st, 1, id); arca_sqlite_bind_str(st, 2, prov);
-            arca_sqlite_bind_str(st, 3, nm); arca_sqlite_bind_i64(st, 4, prio);
-            arca_sqlite_bind_str(st, 5, body); arca_sqlite_bind_str(st, 6, ts); arca_sqlite_bind_str(st, 7, ts);
-            arca_sqlite_step(st); arca_sqlite_finalize(st);
-            return arca_web_reply(req, 201, "application/json", arca_strcat("{\"id\":", arca_strcat(jstr(id), ",\"status\":\"created\"}")));
-        }
-        return arca_web_reply(req, 200, "application/json", "[]");
-    }
-    if str_eq(path, "/api/provider-nodes") {
-        if str_eq(method, "POST") {
-            let id: string = arca_crypto_uuid_v4();
-            let st = arca_sqlite_prepare(db, "INSERT INTO providerNodes (id, type, name, data, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)");
-            arca_sqlite_bind_str(st, 1, id); arca_sqlite_bind_str(st, 2, arca_web_json_get(body, "type"));
-            arca_sqlite_bind_str(st, 3, arca_web_json_get(body, "name")); arca_sqlite_bind_str(st, 4, body);
-            arca_sqlite_bind_str(st, 5, ts); arca_sqlite_bind_str(st, 6, ts);
-            arca_sqlite_step(st); arca_sqlite_finalize(st);
-            return arca_web_reply(req, 201, "application/json", arca_strcat("{\"id\":", arca_strcat(jstr(id), ",\"status\":\"created\"}")));
-        }
-        return arca_web_reply(req, 200, "application/json", "[]");
-    }
-    if str_eq(path, "/api/combos") {
-        if str_eq(method, "POST") {
-            let id: string = arca_crypto_uuid_v4();
-            let st = arca_sqlite_prepare(db, "INSERT INTO combos (id, name, kind, models, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)");
-            arca_sqlite_bind_str(st, 1, id); arca_sqlite_bind_str(st, 2, arca_web_json_get(body, "name"));
-            arca_sqlite_bind_str(st, 3, arca_web_json_get(body, "kind")); arca_sqlite_bind_str(st, 4, body);
-            arca_sqlite_bind_str(st, 5, ts); arca_sqlite_bind_str(st, 6, ts);
-            arca_sqlite_step(st); arca_sqlite_finalize(st);
-            return arca_web_reply(req, 201, "application/json", arca_strcat("{\"id\":", arca_strcat(jstr(id), ",\"status\":\"created\"}")));
-        }
-        return arca_web_reply(req, 200, "application/json", "[]");
-    }
-    if str_eq(path, "/api/models") { return handle_models(db, req); }
-    if str_eq(path, "/api/models/custom") && str_eq(method, "POST") {
-        let st = arca_sqlite_prepare(db, "INSERT OR REPLACE INTO kv (scope, key, value) VALUES ('custom_models', ?, ?)");
-        arca_sqlite_bind_str(st, 1, arca_web_json_get(body, "id")); arca_sqlite_bind_str(st, 2, body);
-        arca_sqlite_step(st); arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"saved\"}");
-    }
-    if str_eq(path, "/api/proxies") && str_eq(method, "POST") {
-        let id: string = arca_crypto_uuid_v4();
-        let st = arca_sqlite_prepare(db, "INSERT INTO proxyRoutes (id, name, scheme, host, port, isEnabled, createdAt, updatedAt) VALUES (?, ?, 'http', ?, ?, 1, ?, ?)");
-        arca_sqlite_bind_str(st, 1, id); arca_sqlite_bind_str(st, 2, arca_web_json_get(body, "name"));
-        arca_sqlite_bind_str(st, 3, arca_web_json_get(body, "host"));
-        arca_sqlite_bind_i64(st, 4, arca_parse_int(arca_web_json_get(body, "port")));
-        arca_sqlite_bind_str(st, 5, ts); arca_sqlite_bind_str(st, 6, ts);
-        arca_sqlite_step(st); arca_sqlite_finalize(st);
-        return arca_web_reply(req, 201, "application/json", arca_strcat("{\"id\":", arca_strcat(jstr(id), ",\"status\":\"created\"}")));
-    }
-    if str_eq(path, "/api/chat/sessions") && str_eq(method, "POST") {
-        let id: string = arca_crypto_uuid_v4();
-        let st = arca_sqlite_prepare(db, "INSERT INTO chatSessions (id, title, model, messageCount, createdAt, updatedAt) VALUES (?, ?, ?, 0, ?, ?)");
-        arca_sqlite_bind_str(st, 1, id); arca_sqlite_bind_str(st, 2, arca_web_json_get(body, "title"));
-        arca_sqlite_bind_str(st, 3, arca_web_json_get(body, "model"));
-        arca_sqlite_bind_str(st, 4, ts); arca_sqlite_bind_str(st, 5, ts);
-        arca_sqlite_step(st); arca_sqlite_finalize(st);
-        return arca_web_reply(req, 201, "application/json", arca_strcat("{\"id\":", arca_strcat(jstr(id), ",\"status\":\"created\"}")));
-    }
-    if str_eq(path, "/api/usage/stats") {
-        let st = arca_sqlite_prepare(db, "SELECT count(*), COALESCE(sum(promptTokens),0), COALESCE(sum(completionTokens),0) FROM usageHistory");
-        let reqs: i64 = 0; let pt: i64 = 0; let ct: i64 = 0;
-        if arca_sqlite_step(st) == 1 {
-            reqs = arca_sqlite_col_i64(st, 0); pt = arca_sqlite_col_i64(st, 1); ct = arca_sqlite_col_i64(st, 2);
-        }
-        arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", arca_strcat("{\"totalRequests\":", arca_strcat(arca_int_to_str(reqs), arca_strcat(",\"promptTokens\":", arca_strcat(arca_int_to_str(pt), arca_strcat(",\"completionTokens\":", arca_strcat(arca_int_to_str(ct), "}")))))));
-    }
-    if str_eq(path, "/api/usage/charts") || str_eq(path, "/api/usage/chart") || str_eq(path, "/api/usage/models") || str_eq(path, "/api/usage/provider-summary") {
-        let st = arca_sqlite_prepare(db, "SELECT COALESCE(provider,'unknown'), COALESCE(model,'unknown'), count(*) FROM usageHistory GROUP BY provider, model");
-        let out: string = "["; let first = 1;
-        while arca_sqlite_step(st) == 1 {
-            if first == 0 { out = arca_strcat(out, ","); }
-            first = 0;
-            out = arca_strcat(out, arca_strcat("{\"provider\":", arca_strcat(jstr(arca_sqlite_col_str(st, 0)),
-                arca_strcat(",\"model\":", arca_strcat(jstr(arca_sqlite_col_str(st, 1)),
-                arca_strcat(",\"requests\":", arca_strcat(arca_int_to_str(arca_sqlite_col_i64(st, 2)), "}")))))));
-        }
-        arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", arca_strcat(out, "]"));
-    }
-    if str_eq(path, "/api/traces") {
-        let st = arca_sqlite_prepare(db, "SELECT id, status, provider, model, latencyMs, fallbackCount FROM traces ORDER BY timestamp DESC LIMIT 50");
-        let out: string = "["; let first = 1;
-        while arca_sqlite_step(st) == 1 {
-            if first == 0 { out = arca_strcat(out, ","); }
-            first = 0;
-            out = arca_strcat(out, arca_strcat("{\"id\":", arca_strcat(jstr(arca_sqlite_col_str(st, 0)),
-                arca_strcat(",\"status\":", arca_strcat(jstr(arca_sqlite_col_str(st, 1)),
-                arca_strcat(",\"provider\":", arca_strcat(jstr(arca_sqlite_col_str(st, 2)),
-                arca_strcat(",\"model\":", arca_strcat(jstr(arca_sqlite_col_str(st, 3)),
-                arca_strcat(",\"latencyMs\":", arca_strcat(arca_int_to_str(arca_sqlite_col_i64(st, 4)),
-                arca_strcat(",\"fallbackCount\":", arca_strcat(arca_int_to_str(arca_sqlite_col_i64(st, 5)), "}")))))))))))));
-        }
-        arca_sqlite_finalize(st);
-        return arca_web_reply(req, 200, "application/json", arca_strcat(out, "]"));
-    }
-    if str_eq(path, "/api/optimizer/preview") {
-        return arca_web_reply(req, 200, "application/json", "{\"optimized\":\"hello world from arca\"}");
-    }
-    if str_eq(path, "/api/backup") {
-        arca_sqlite_exec(db, "PRAGMA wal_checkpoint(PASSIVE);");
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"backed_up\"}");
-    }
-    if str_eq(path, "/api/config/import") {
-        return arca_web_reply(req, 200, "application/json", "{\"status\":\"imported\"}");
-    }
-    return arca_web_reply(req, 200, "application/json", "{\"ok\":true}");
-}
-
-fn dispatch(db: i64, req: i64, static_dir: string, start_ms: i64) -> i32 {
-    let method: string = arca_web_req_method(req);
-    let path: string = arca_web_req_path(req);
-
-    if str_eq(method, "OPTIONS") { return arca_web_reply(req, 204, "text/plain", ""); }
-    if str_eq(path, "/v1/chat/completions") && str_eq(method, "POST") { return handle_chat(db, req); }
-    if str_eq(path, "/v1/models") && str_eq(method, "GET") { return handle_models(db, req); }
-    if arca_starts_with(path, "/api/") != 0 { return handle_api(db, req, method, path, start_ms); }
-
-    let idx: string = arca_strcat(static_dir, "/index.html");
-    if file_exists(idx) != 0 { return arca_web_reply_file(req, 200, "text/html; charset=utf-8", "", idx); }
-    return reply_err(req, 404, "Not Found");
-}
-
-fn run_router() -> i32 ! string {
-    let db_path: string = env_or("MYAIROUTER_DB_PATH", "./data/myairouter.db");
-    let static_dir: string = env_or("MYAIROUTER_STATIC_DIR", "./web/dist");
-    let port = arca_parse_int(env_or("PORT", "20128"));
-    if port <= 0 { return fail("invalid PORT"); }
-
-    let db = init_db(db_path);
-    if db == 0 { return fail("failed to initialize SQLite WAL"); }
-    let srv = arca_web_bind(port);
-    if srv == 0 { return fail("failed to bind kqueue socket"); }
-
-    let start_ms = arca_time_ms();
-    println("MyAiRouter (100% Pure Arca + kqueue + SQLite WAL) listening on port:");
-    println(port);
-
-    let running = 1;
-    let req: i64 = 0;
-    while running == 1 {
-        req = arca_web_next_request(srv);
-        if req != 0 {
-            dispatch(db, req, static_dir, start_ms);
-            arca_request_arena_reset();
-        }
-    }
-    return 0;
-}
-
-fn main() {
-    let _res = run_router();
+    0
 }

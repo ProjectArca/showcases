@@ -1,0 +1,68 @@
+// ArcaKV: Mini Redis-Compatible RESP Server in 100% Pure Arca.
+
+import { get as env_get } from "std/env"
+import { TcpListener, close as net_close, recv } from "std/net"
+import { parse_int } from "std/string"
+import { CliApp } from "arca-cli-kit"
+import { process_resp_buffer } from "./resp"
+import { KvStore } from "./store"
+
+fn env_or(name: string, fallback: string) -> string {
+    let v = env_get(name)
+    if v != "" { return v }
+    fallback
+}
+
+fn serve_client(fd: i32, store: KvStore) {
+    let mut buf = ""
+    loop {
+        let chunk = recv(fd)
+        if chunk == "" { break }
+        buf = buf + chunk
+        let res = process_resp_buffer(fd, buf, store)
+        buf = res.rest
+        if res.should_close { break }
+    }
+    net_close(fd)
+}
+
+fn main() -> i32 {
+    let cli = CliApp.new("arca-kv", "0.2026.12", "Mini Redis-Compatible RESP Server")
+    defer cli.free()
+    let def_port = parse_int(env_or("PORT", "6379"))
+    cli.flag_i32("port", "p", false, def_port, "TCP RESP port")
+    cli.flag_str("db", "d", false, env_or("ARCA_KV_SNAPSHOT", "./data/arca-kv.rdb"), "Snapshot file path")
+
+    let parsed = cli.parse_os()
+    if parsed.is_err {
+        println("ERROR: " + parsed.err)
+        return 1
+    }
+    if !parsed.ok { return 0 }
+
+    let port = cli.get_i32("port")
+    let snap_path = cli.get_str("db")
+    if port <= 0 {
+        println("ERROR: invalid port")
+        return 1
+    }
+
+    let store = KvStore.open(snap_path)
+    let listener = TcpListener.bind(port)
+    if listener.fd < 0 {
+        println("ERROR: failed to bind TCP port")
+        return 1
+    }
+
+    println("ArcaKV (Pure Arca RESP2 Server) listening on port:")
+    println(port)
+
+    loop {
+        let client_fd = listener.accept()
+        if client_fd >= 0 {
+            serve_client(client_fd, store)
+        }
+    }
+    listener.close()
+    0
+}

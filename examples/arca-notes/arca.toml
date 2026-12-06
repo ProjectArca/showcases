@@ -5,8 +5,8 @@ arca = "0.2026.12"
 edition = "2026"
 
 [dependencies]
-arca-desk = { git = "https://github.com/ProjectArca/arca-desk", tag = "0.2026.12" }
-arca-sqlite = { git = "https://github.com/ProjectArca/arca-sqlite", tag = "0.2026.12" }
+arca-desk = { path = "../../../libs/arca-desk" }
+arca-sqlite = { path = "../../../libs/arca-sqlite" }
 
 [c_sources]
 files = ["csrc/notes_bridge.c"]

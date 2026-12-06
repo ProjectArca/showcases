@@ -1,0 +1,107 @@
+// MyAiRouter: SQLite WAL initialization, gateway authentication, and trace recording.
+
+import { get as env_get } from "std/env"
+import { get as json_get } from "std/json"
+import { len, slice, starts_with, to_string } from "std/string"
+import { unix_ms } from "std/time"
+import { Database } from "arca-sqlite"
+import { Migrator } from "arca-sqlite/migrator"
+import { QueryBuilder } from "arca-sqlite/query"
+import { Transaction } from "arca-sqlite/tx"
+import { Context } from "arca-web/context"
+
+export fn env_or(name: string, fallback: string) -> string {
+    let v = env_get(name)
+    if v != "" { return v }
+    fallback
+}
+
+export fn init_db(db_path: string) -> Database ! string {
+    let db = Database.open(db_path)?
+    db.exec("PRAGMA foreign_keys=ON;")?
+    let m = Migrator.new(db)?
+    let schema = "CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS providerConnections (id TEXT PRIMARY KEY, provider TEXT NOT NULL, authType TEXT NOT NULL, name TEXT, email TEXT, priority INTEGER DEFAULT 1, isActive INTEGER DEFAULT 1, data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS apiKeys (id TEXT PRIMARY KEY, key TEXT UNIQUE NOT NULL, name TEXT, machineId TEXT, scope TEXT, isActive INTEGER DEFAULT 1, createdAt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS providerNodes (id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL, data TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS combos (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, kind TEXT, models TEXT NOT NULL, policy TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS kv (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)); CREATE TABLE IF NOT EXISTS usageHistory (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, provider TEXT, model TEXT, connectionId TEXT, apiKey TEXT, endpoint TEXT, promptTokens INTEGER DEFAULT 0, completionTokens INTEGER DEFAULT 0, cachedTokens INTEGER DEFAULT 0, cost REAL DEFAULT 0, status TEXT, tokens TEXT, meta TEXT); CREATE TABLE IF NOT EXISTS usageDaily (dateKey TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS traces (id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, status TEXT DEFAULT 'ok', provider TEXT, model TEXT, route TEXT DEFAULT 'direct', node TEXT, routeNodes TEXT, attempt INTEGER DEFAULT 1, totalAttempts INTEGER DEFAULT 1, latencyMs INTEGER DEFAULT 0, ttfbMs INTEGER DEFAULT 0, inputTokens INTEGER DEFAULT 0, outputTokens INTEGER DEFAULT 0, cachedTokens INTEGER DEFAULT 0, compression INTEGER DEFAULT 0, cache TEXT DEFAULT 'bypass', cost REAL DEFAULT 0, isStream INTEGER DEFAULT 0, retryCount INTEGER DEFAULT 0, fallbackCount INTEGER DEFAULT 0, targetAttempts TEXT, pipeline TEXT, requestMeta TEXT, responseMeta TEXT, errorCode INTEGER, errorMessage TEXT, request TEXT, response TEXT); CREATE TABLE IF NOT EXISTS models (id TEXT PRIMARY KEY, name TEXT NOT NULL, primary_provider TEXT NOT NULL, fallback_provider TEXT, fallback_model TEXT, compression_enabled INTEGER DEFAULT 0, compression_strategy TEXT DEFAULT 'balanced', compression_trigger TEXT DEFAULT 'threshold', compression_threshold INTEGER DEFAULT 64000, preserve_recent_messages INTEGER DEFAULT 20, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS chatSessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, model TEXT, systemPrompt TEXT, messageCount INTEGER DEFAULT 0, filePath TEXT, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS proxyRoutes (id TEXT PRIMARY KEY, name TEXT NOT NULL, scheme TEXT NOT NULL DEFAULT 'http', host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT, password TEXT, isEnabled INTEGER DEFAULT 1, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL);"
+    m.apply(1, "myairouter_initial_schema", schema)?
+
+    let st = db.prepare("SELECT count(*) FROM settings WHERE id = 1")?
+    let mut cnt: i64 = 0
+    if st.next_row() { cnt = st.row().get_i64(0) }
+    st.finalize()
+    if cnt == 0 {
+        db.exec("INSERT INTO settings (id, data) VALUES (1, '{\"requireLogin\":false,\"optimizerEnabled\":false}');")?
+    }
+    db
+}
+
+export fn auth_gateway(db: Database, ctx: Context) -> string ! string {
+    let st = db.prepare("SELECT data FROM settings WHERE id = 1")?
+    let mut sdata = "{}"
+    if st.next_row() { sdata = st.row().get_str(0) }
+    st.finalize()
+    let must_auth = json_get(sdata, "requireLogin") == "true"
+
+    let auth = ctx.header("Authorization")
+    if starts_with(auth, "Bearer ") && len(auth) > 7 {
+        let key = slice(auth, 7)
+        if !must_auth { return key }
+        let kst = db.prepare("SELECT isActive FROM apiKeys WHERE key = ? AND isActive = 1 LIMIT 1")?
+        kst.bind_str(1, key)
+        let ok = kst.next_row()
+        kst.finalize()
+        if ok { return key }
+        return ""
+    }
+    if !must_auth { return "guest" }
+    ""
+}
+
+export fn record_trace(
+    db: Database,
+    req_id: string,
+    provider: string,
+    model: string,
+    conn_id: string,
+    api_key: string,
+    lat: i64,
+    ptoks: i64,
+    ctoks: i64,
+    is_stream: i64,
+    retries: i64,
+    fallbacks: i64,
+    status: string
+) -> i32 ! string {
+    let ts = to_string(unix_ms())
+    let tx = Transaction.begin(db)?
+    defer tx.auto_rollback()
+
+    let uqb = QueryBuilder.insert("usageHistory")
+    defer uqb.free()
+    uqb.set_str("timestamp", ts)
+    uqb.set_str("provider", provider)
+    uqb.set_str("model", model)
+    uqb.set_str("connectionId", conn_id)
+    uqb.set_str("apiKey", api_key)
+    uqb.set_str("endpoint", "/v1/chat/completions")
+    uqb.set_i64("promptTokens", ptoks)
+    uqb.set_i64("completionTokens", ctoks)
+    uqb.set_str("status", status)
+    uqb.exec(db)?
+
+    let tqb = QueryBuilder.insert("traces")
+    defer tqb.free()
+    tqb.set_str("id", req_id)
+    tqb.set_str("timestamp", ts)
+    tqb.set_str("status", status)
+    tqb.set_str("provider", provider)
+    tqb.set_str("model", model)
+    tqb.set_i64("latencyMs", lat)
+    tqb.set_i64("inputTokens", ptoks)
+    tqb.set_i64("outputTokens", ctoks)
+    tqb.set_i64("isStream", is_stream)
+    tqb.set_i64("retryCount", retries)
+    tqb.set_i64("fallbackCount", fallbacks)
+    tqb.exec(db)?
+
+    tx.commit()?
+    0
+}

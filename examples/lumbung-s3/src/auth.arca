@@ -1,0 +1,158 @@
+// LumbungS3: User registration, authentication, token verification & RBAC.
+
+import { get as json_get } from "std/json"
+import { len, slice, split } from "std/string"
+import { unix_ms } from "std/time"
+import { b64_encode, sha256_hex, uuid_v4 } from "arca-crypto"
+import { Database } from "arca-sqlite"
+import { QueryBuilder } from "arca-sqlite/query"
+import { Context } from "arca-web/context"
+import { JsonBuilder } from "arca-web/json"
+import { env_or, jstr, verify_auth_json } from "./db"
+
+fn auth_register(db: Database, ctx: Context, body: string) -> i32 ! string {
+    let username = json_get(body, "username")
+    let email = json_get(body, "email")
+    let password = json_get(body, "password")
+    if username == "" || email == "" || password == "" {
+        return ctx.reply_err(400, "Missing required fields")
+    }
+    let chk = db.prepare("SELECT id FROM users WHERE email = ? OR username = ? LIMIT 1")?
+    chk.bind_str(1, email)
+    chk.bind_str(2, username)
+    let has_user = chk.next_row()
+    if has_user {
+        chk.finalize()
+        return ctx.reply_err(400, "User already exists")
+    }
+    chk.finalize()
+
+    let id = uuid_v4()
+    let salt = uuid_v4()
+    let pw_hash = sha256_hex(password + salt)
+    let qb = QueryBuilder.insert("users")
+    defer qb.free()
+    qb.set_str("id", id)
+    qb.set_str("username", username)
+    qb.set_str("email", email)
+    qb.set_str("password_hash", pw_hash)
+    qb.set_str("salt", salt)
+    qb.set_str("role", "user")
+    qb.set_str("status", "active")
+    qb.exec(db)?
+    ctx.reply_json(200, "{\"status\":\"success\",\"message\":\"User registered successfully\"}")
+}
+
+fn auth_login(db: Database, ctx: Context, body: string) -> i32 ! string {
+    let email = json_get(body, "email")
+    let password = json_get(body, "password")
+    let adm_u = env_or("ADMIN_USERNAME", "admin@mail.com")
+    let adm_p = env_or("ADMIN_PASSWORD", "lumbungs3admin")
+
+    let mut uname = ""
+    let mut role = "user"
+    let mut uid = ""
+    if email == adm_u && password == adm_p {
+        uname = adm_u
+        role = "admin"
+    } else {
+        let st = db.prepare("SELECT id, username, password_hash, salt, role, status FROM users WHERE email = ? LIMIT 1")?
+        st.bind_str(1, email)
+        if !st.next_row() {
+            st.finalize()
+            return ctx.reply_err(401, "Invalid email or password")
+        }
+        let r = st.row()
+        let db_id = r.get_str(0)
+        let db_un = r.get_str(1)
+        let db_pw = r.get_str(2)
+        let db_salt = r.get_str(3)
+        let db_role = r.get_str(4)
+        let db_stat = r.get_str(5)
+        st.finalize()
+        if db_stat == "inactive" {
+            return ctx.reply_err(403, "Account deactivated")
+        }
+        if sha256_hex(password + db_salt) != db_pw {
+            return ctx.reply_err(401, "Invalid email or password")
+        }
+        uid = db_id
+        uname = db_un
+        role = db_role
+    }
+    let exp = unix_ms() + 604800000
+    let jb = JsonBuilder.begin()
+    jb.str("username", uname)
+    jb.str("role", role)
+    jb.str("userId", uid)
+    jb.num("expiresAt", exp)
+    let payload = jb.build()
+    let b64 = b64_encode(payload)
+    let sig = sha256_hex(b64 + adm_p)
+    let out = JsonBuilder.begin()
+    out.str("token", b64 + "." + sig)
+    out.str("username", uname)
+    out.str("role", role)
+    out.str("status", "success")
+    ctx.reply_json(200, out.build())
+}
+
+fn auth_users(db: Database, ctx: Context, method: string, sub_path: string, body: string) -> i32 ! string {
+    if method == "GET" && sub_path == "/users" {
+        let st = db.prepare("SELECT id, username, email, role, status FROM users ORDER BY created_at DESC")?
+        let mut out = "["
+        let mut first = true
+        while st.next_row() {
+            let r = st.row()
+            if !first { out = out + "," }
+            first = false
+            let jb = JsonBuilder.begin()
+            jb.str("id", r.get_str(0))
+            jb.str("username", r.get_str(1))
+            jb.str("email", r.get_str(2))
+            jb.str("role", r.get_str(3))
+            jb.str("status", r.get_str(4))
+            out = out + jb.build()
+        }
+        st.finalize()
+        return ctx.reply_json(200, out + "]")
+    }
+    if method == "PATCH" && len(sub_path) > 7 {
+        let uid = split(slice(sub_path, 7), "/", 0)
+        let st = db.prepare("UPDATE users SET status = ? WHERE id = ?")?
+        st.bind_str(1, json_get(body, "status"))
+        st.bind_str(2, uid)
+        st.exec()?
+        return ctx.reply_json(200, "{\"status\":\"updated\"}")
+    }
+    if method == "DELETE" && len(sub_path) > 7 {
+        let uid = slice(sub_path, 7)
+        let st = db.prepare("DELETE FROM users WHERE id = ?")?
+        st.bind_str(1, uid)
+        st.exec()?
+        return ctx.reply_json(200, "{\"status\":\"deleted\"}")
+    }
+    ctx.reply_err(404, "Auth route not found")
+}
+
+export fn handle_auth(db: Database, ctx: Context) -> i32 ! string {
+    let method = ctx.method()
+    let sub_path = slice(ctx.path(), 9)
+    let body = ctx.body()
+
+    if method == "POST" && sub_path == "/register" {
+        return auth_register(db, ctx, body)
+    }
+    if method == "POST" && sub_path == "/login" {
+        return auth_login(db, ctx, body)
+    }
+    let ujson = verify_auth_json(ctx)
+    if ujson == "" { return ctx.reply_err(401, "Unauthorized") }
+    if method == "GET" && sub_path == "/verify" {
+        return ctx.reply_json(200, "{\"valid\":true,\"user\":" + ujson + "}")
+    }
+    if json_get(ujson, "role") != "admin" {
+        return ctx.reply_err(403, "Forbidden: Requires super admin privileges")
+    }
+    auth_users(db, ctx, method, sub_path, body)
+}

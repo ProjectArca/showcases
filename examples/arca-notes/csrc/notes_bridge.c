@@ -16,7 +16,18 @@ extern int32_t arca_desk_ipc_register(const char* channel, void* handler);
 
 static int64_t g_notes_db = 0;
 
+static void ensure_notes_db(void) {
+    if (g_notes_db == 0) {
+        const char* p = getenv("ARCA_NOTES_DB");
+        g_notes_db = arca_sqlite_open(p ? p : "/tmp/arca_notes.db");
+        if (g_notes_db != 0) {
+            arca_sqlite_exec(g_notes_db, "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);");
+        }
+    }
+}
+
 static const char* query_notes_json(void) {
+    ensure_notes_db();
     static char resp[65536];
     size_t pos = 0;
     pos += (size_t)snprintf(resp + pos, sizeof(resp) - pos, "[");
@@ -37,6 +48,7 @@ static const char* query_notes_json(void) {
 
 static const char* handle_save_note(const char* channel, const char* payload_json) {
     (void)channel;
+    ensure_notes_db();
     int64_t ins = arca_sqlite_prepare(g_notes_db, "INSERT INTO notes (body) VALUES (?);");
     if (ins) {
         arca_sqlite_bind_str(ins, 1, payload_json ? payload_json : "{}");
@@ -53,6 +65,7 @@ static const char* handle_list_notes(const char* channel, const char* payload_js
 
 static const char* handle_delete_note(const char* channel, const char* payload_json) {
     (void)channel;
+    ensure_notes_db();
     int64_t id = payload_json ? strtoll(payload_json, NULL, 10) : 0;
     if (id > 0) {
         int64_t del = arca_sqlite_prepare(g_notes_db, "DELETE FROM notes WHERE id = ?;");
@@ -71,4 +84,10 @@ int32_t notes_init_ipc(int64_t db_handle) {
     arca_desk_ipc_register("list_notes", (void*)handle_list_notes);
     arca_desk_ipc_register("delete_note", (void*)handle_delete_note);
     return 0;
+}
+
+static void __attribute__((constructor)) notes_auto_register_ipc(void) {
+    arca_desk_ipc_register("save_note", (void*)handle_save_note);
+    arca_desk_ipc_register("list_notes", (void*)handle_list_notes);
+    arca_desk_ipc_register("delete_note", (void*)handle_delete_note);
 }
