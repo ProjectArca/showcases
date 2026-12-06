@@ -33,10 +33,43 @@ fn fib(n: i64) -> i64 {
     return fib(n - 1) + fib(n - 2);
 }
 
-fn main() {
-    let _r = calc_ratio(100, 5);
-    let _err = calc_ratio(100, 0);
-    let h = FnvHasher { seed: 2166136261 };
-    println(h.tag());
-    println(fib(10));
+enum EvalStatus {
+    Ok,
+    Err(i32),
+}
+
+fn eval_code(s: EvalStatus) -> i32 {
+    match s {
+        EvalStatus.Ok => 0,
+        EvalStatus.Err(code) => code,
+    }
+}
+
+fn apply_twice(x: i32, f: fn(i32) -> i32) -> i32 {
+    f(f(x))
+}
+
+fn inc_one(x: i32) -> i32 {
+    x + 1
+}
+
+fn main() -> i32 ! string {
+    let q = calc_ratio(100, 5)?
+    let _err = calc_ratio(100, 0)
+    let mut acc = q
+    acc += 10
+    acc -= 5
+    acc *= 2
+    acc /= 5
+    let mut msg = "arca"
+    msg += "-cr"
+    println(msg)
+    println(acc)
+    let code = eval_code(EvalStatus.Err(42))
+    let bumped = apply_twice(code, inc_one)
+    println(`{"code":${code},"bumped":${bumped},"ok":${code == 42}}`)
+    let h = FnvHasher { seed: 2166136261 }
+    println(h.tag())
+    println(fib(10))
+    0
 }

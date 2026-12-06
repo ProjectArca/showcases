@@ -1,16 +1,16 @@
 import { get } from "std/env"
 import { remove } from "std/fs"
-import { len, to_string } from "std/string"
+import { len } from "std/string"
 import { now_ms } from "std/time"
 import { Database } from "arca-sqlite"
 import { Transaction } from "arca-sqlite/tx"
 
-fn run_bench() -> i32 ! string {
+fn main() -> i32 ! string {
     let db_env = get("BENCH_DB")
     let db_path = if db_env != "" { db_env } else { "/tmp/bench_arca.db" }
     remove(db_path)
-    remove(db_path + "-wal")
-    remove(db_path + "-shm")
+    remove(`${db_path}-wal`)
+    remove(`${db_path}-shm`)
 
     let db = Database.open(db_path)?
     db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?
@@ -24,9 +24,9 @@ fn run_bench() -> i32 ! string {
     while i <= 50000 {
         ins.reset()
         ins.bind_i64(1, i)
-        ins.bind_str(2, "value-" + to_string(i))
+        ins.bind_str(2, `value-${i}`)
         ins.step()
-        i = i + 1
+        i += 1
     }
     ins.finalize()
     tx.commit()?
@@ -40,23 +40,14 @@ fn run_bench() -> i32 ! string {
         sel.reset()
         sel.bind_i64(1, (j * 5) % 50000 + 1)
         if sel.next_row() {
-            sum_len = sum_len + len(sel.row().get_str(0))
+            sum_len += len(sel.row().get_str(0))
         }
-        j = j + 1
+        j += 1
     }
     sel.finalize()
     let read_ms = now_ms() - t1
 
     db.close()
-    println("{\"insert_ms\":" + to_string(insert_ms) + ",\"read_ms\":" + to_string(read_ms) + ",\"sum_len\":" + to_string(sum_len) + "}")
-    0
-}
-
-fn main() -> i32 {
-    let r = run_bench()
-    if r.is_err {
-        println("ERROR: " + r.err)
-        return 1
-    }
+    println(`{"insert_ms":${insert_ms},"read_ms":${read_ms},"sum_len":${sum_len}}`)
     0
 }

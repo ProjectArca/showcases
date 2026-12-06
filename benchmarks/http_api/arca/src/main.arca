@@ -1,31 +1,29 @@
 import { get } from "std/env"
 import { parse_int } from "std/string"
 import { App } from "arca-web"
+import { Context } from "arca-web/context"
 
-fn main() -> i32 {
+fn handle_json(ctx: Context) -> i32 {
+    ctx.reply_json(200, `{"message":"hello","ok":true}`)
+}
+
+fn handle_user(ctx: Context) -> i32 {
+    ctx.reply_json(200, `{"id":"${ctx.param("id")}","role":"member"}`)
+}
+
+fn handle_echo(ctx: Context) -> i32 {
+    ctx.reply_json(200, ctx.body())
+}
+
+fn main() -> i32 ! string {
     let p_str = get("PORT")
     let port: i32 = if p_str != "" { parse_int(p_str) } else { 18081 }
-    let app_res = App.bind(port)
-    if app_res.is_err { return 1 }
-    let app = app_res.ok
+    let app = App.bind(port)?
 
-    app.get("/json", 1)
-    app.get("/users/:id", 2)
-    app.post("/echo", 3)
+    app.get_fn("/json", handle_json)
+    app.get_fn("/users/:id", handle_user)
+    app.post_fn("/echo", handle_echo)
 
     println("READY")
-    loop {
-        let ctx = app.next()
-        let rid = app.dispatch(ctx)
-        if rid == 1 {
-            ctx.reply_json(200, "{\"message\":\"hello\",\"ok\":true}")
-        } else if rid == 2 {
-            ctx.reply_json(200, "{\"id\":\"" + ctx.param("id") + "\",\"role\":\"member\"}")
-        } else if rid == 3 {
-            ctx.reply_json(200, ctx.body())
-        } else {
-            ctx.reply_not_found()
-        }
-    }
-    0
+    app.serve()
 }

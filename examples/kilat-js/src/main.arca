@@ -2,90 +2,106 @@
 // All routing, middleware, JWT auth, OpenAPI, and handlers run via typed Arca packages.
 
 import { get as env_get } from "std/env"
-import { len, parse_int, slice, starts_with, to_string } from "std/string"
-import { now_ms, now_ns } from "std/time"
+import { len, parse_int, slice, starts_with } from "std/string"
+import { now_ms } from "std/time"
 import { jwt_verify_hs256 } from "arca-crypto"
 import { App } from "arca-web"
 import { Context } from "arca-web/context"
 import { JsonBuilder } from "arca-web/json"
 import { cors } from "arca-web/middleware"
 
-fn reply_timed(ctx: Context, status: i32, ct: string, body: string, t0: i64) -> i32 {
-    let dt_us = (now_ns() - t0) / 1000
-    let hdr = "X-Response-Time: " + to_string(dt_us) + "us\r\n"
-    ctx.reply_headers(status, ct, hdr, body)
+fn reply_timed(ctx: Context, status: i32, ct: string, body: string) -> i32 {
+    let dt_us = (now_ms() - ctx.start_ms) * 1000
+    ctx.reply_headers(status, ct, `X-Response-Time: ${dt_us}us\r\n`, body)
 }
 
-fn handle_profile(ctx: Context, t0: i64) -> i32 {
+fn handle_root(ctx: Context) -> i32 {
+    reply_timed(ctx, 200, "application/json", `{"message":"Welcome to KilatJS Core API!","status":"success"}`)
+}
+
+fn handle_about(ctx: Context) -> i32 {
+    reply_timed(
+        ctx,
+        200,
+        "text/html; charset=utf-8",
+        `<!DOCTYPE html><html><head><title>About KilatJS Arca</title></head><body><h1>KilatJS on Arca Native</h1><p>100% Pure Arca kqueue HTTP/1.1 SSR &amp; API router.</p></body></html>`,
+    )
+}
+
+fn handle_openapi(ctx: Context) -> i32 {
+    reply_timed(
+        ctx,
+        200,
+        "application/json",
+        `{"openapi":"3.0.0","info":{"title":"KilatJS Arca API","version":"0.2026.12"}}`,
+    )
+}
+
+fn handle_docs(ctx: Context) -> i32 {
+    reply_timed(
+        ctx,
+        200,
+        "text/html; charset=utf-8",
+        `<!DOCTYPE html><html><head><title>KilatJS Arca Docs</title></head><body><h1>KilatJS Arca OpenAPI 3.0</h1><p><a href="/openapi.json">/openapi.json</a></p></body></html>`,
+    )
+}
+
+fn handle_hello(ctx: Context) -> i32 {
+    let qname = ctx.query("name")
+    let name = if qname != "" { qname } else { "Guest" }
+    let jb = JsonBuilder.begin()
+    jb.str("message", `Hello, ${name}!`)
+    jb.str("runtime", "arca")
+    reply_timed(ctx, 200, "application/json", jb.build())
+}
+
+fn handle_health(ctx: Context) -> i32 {
+    let jb = JsonBuilder.begin()
+    jb.str("status", "healthy")
+    jb.num("uptime", now_ms() - ctx.start_ms)
+    jb.str("version", "0.2026.12")
+    jb.str("runtime", "arca-kqueue")
+    reply_timed(ctx, 200, "application/json", jb.build())
+}
+
+fn handle_profile(ctx: Context) -> i32 {
     let auth = ctx.header("Authorization")
     if !starts_with(auth, "Bearer ") || len(auth) <= 7 {
-        return reply_timed(ctx, 401, "application/json", "{\"error\":\"Unauthorized: No token provided\"}", t0)
+        return reply_timed(ctx, 401, "application/json", `{"error":"Unauthorized: No token provided"}`)
     }
-    let token = slice(auth, 7)
-    let payload = jwt_verify_hs256(token, "my-super-secret")
+    let payload = jwt_verify_hs256(slice(auth, 7), "my-super-secret")
     if payload == "" {
-        return reply_timed(ctx, 401, "application/json", "{\"error\":\"Unauthorized: Invalid token\"}", t0)
+        return reply_timed(ctx, 401, "application/json", `{"error":"Unauthorized: Invalid token"}`)
     }
-    reply_timed(ctx, 200, "application/json", "{\"message\":\"This is a protected profile\",\"user\":" + payload + "}", t0)
+    reply_timed(ctx, 200, "application/json", `{"message":"This is a protected profile","user":${payload}}`)
 }
 
-fn dispatch_route(ctx: Context, rid: i64, start_sec: i64, t0: i64) -> i32 {
-    if rid == 1 {
-        return reply_timed(ctx, 200, "application/json", "{\"message\":\"Welcome to KilatJS Core API!\",\"status\":\"success\"}", t0)
-    }
-    if rid == 2 {
-        return reply_timed(ctx, 200, "text/html; charset=utf-8",
-            "<!DOCTYPE html><html><head><title>About KilatJS Arca</title></head><body><h1>KilatJS on Arca Native</h1><p>100% Pure Arca kqueue HTTP/1.1 SSR &amp; API router.</p></body></html>", t0)
-    }
-    if rid == 3 {
-        return reply_timed(ctx, 200, "application/json",
-            "{\"openapi\":\"3.0.0\",\"info\":{\"title\":\"KilatJS Arca API\",\"version\":\"0.2026.12\"}}", t0)
-    }
-    if rid == 4 {
-        return reply_timed(ctx, 200, "text/html; charset=utf-8",
-            "<!DOCTYPE html><html><head><title>KilatJS Arca Docs</title></head><body><h1>KilatJS Arca OpenAPI 3.0</h1><p><a href=\"/openapi.json\">/openapi.json</a></p></body></html>", t0)
-    }
-    if rid == 5 {
-        let qname = ctx.query("name")
-        let name = if qname != "" { qname } else { "Guest" }
-        let jb = JsonBuilder.begin()
-        jb.str("message", "Hello, " + name + "!")
-        jb.str("runtime", "arca")
-        return reply_timed(ctx, 200, "application/json", jb.build(), t0)
-    }
-    if rid == 6 {
-        let up = (now_ms() / 1000) - start_sec
-        let jb = JsonBuilder.begin()
-        jb.str("status", "healthy")
-        jb.num("uptime", up)
-        jb.str("version", "0.2026.12")
-        jb.str("runtime", "arca-kqueue")
-        return reply_timed(ctx, 200, "application/json", jb.build(), t0)
-    }
-    if rid == 7 { return handle_profile(ctx, t0) }
-    if rid == 8 {
-        return reply_timed(ctx, 200, "application/json", "{\"success\":true,\"data\":[{\"id\":\"1\",\"name\":\"John Doe\",\"role\":\"admin\"}]}", t0)
-    }
-    if rid == 9 {
-        return reply_timed(ctx, 201, "application/json", "{\"success\":true,\"id\":\"3\",\"status\":\"created\"}", t0)
-    }
-    if rid == 10 {
-        let uid = ctx.param("id")
-        return reply_timed(ctx, 200, "application/json", "{\"success\":true,\"data\":{\"id\":\"" + uid + "\",\"name\":\"User " + uid + "\"}}", t0)
-    }
-    if rid == 11 {
-        return reply_timed(ctx, 200, "application/json", "{\"success\":true,\"data\":[{\"id\":\"1\",\"title\":\"KilatJS on Arca\"}]}", t0)
-    }
-    if rid == 12 {
-        let pid = ctx.param("id")
-        return reply_timed(ctx, 200, "application/json", "{\"success\":true,\"data\":{\"id\":\"" + pid + "\",\"status\":\"published\"}}", t0)
-    }
-    if rid == 13 {
-        let req_body = ctx.body()
-        let payload = if req_body != "" { req_body } else { "{}" }
-        return reply_timed(ctx, 200, "application/json", "{\"echo\":" + payload + "}", t0)
-    }
-    reply_timed(ctx, 404, "application/json", "{\"error\":\"Not Found\"}", t0)
+fn handle_users_list(ctx: Context) -> i32 {
+    reply_timed(ctx, 200, "application/json", `{"success":true,"data":[{"id":"1","name":"John Doe","role":"admin"}]}`)
+}
+
+fn handle_users_create(ctx: Context) -> i32 {
+    reply_timed(ctx, 201, "application/json", `{"success":true,"id":"3","status":"created"}`)
+}
+
+fn handle_user_get(ctx: Context) -> i32 {
+    let uid = ctx.param("id")
+    reply_timed(ctx, 200, "application/json", `{"success":true,"data":{"id":"${uid}","name":"User ${uid}"}}`)
+}
+
+fn handle_posts_list(ctx: Context) -> i32 {
+    reply_timed(ctx, 200, "application/json", `{"success":true,"data":[{"id":"1","title":"KilatJS on Arca"}]}`)
+}
+
+fn handle_post_get(ctx: Context) -> i32 {
+    let pid = ctx.param("id")
+    reply_timed(ctx, 200, "application/json", `{"success":true,"data":{"id":"${pid}","status":"published"}}`)
+}
+
+fn handle_echo(ctx: Context) -> i32 {
+    let req_body = ctx.body()
+    let payload = if req_body != "" { req_body } else { "{}" }
+    reply_timed(ctx, 200, "application/json", `{"echo":${payload}}`)
 }
 
 fn resolve_port() -> i32 ! string {
@@ -99,39 +115,27 @@ fn resolve_port() -> i32 ! string {
 }
 
 fn register_routes(app: App) {
-    app.get("/", 1)
-    app.get("/about", 2)
-    app.get("/openapi.json", 3)
-    app.get("/docs", 4)
+    app.get_fn("/", handle_root)
+    app.get_fn("/about", handle_about)
+    app.get_fn("/openapi.json", handle_openapi)
+    app.get_fn("/docs", handle_docs)
     let api = app.scope("/api")
-    api.get("/hello", 5)
-    api.get("/health", 6)
-    api.get("/profile", 7)
-    api.get("/users", 8)
-    api.post("/users", 9)
-    api.get("/users/:id", 10)
-    api.get("/posts", 11)
-    api.get("/posts/:id", 12)
-    api.post("/echo", 13)
+    api.get_fn("/hello", handle_hello)
+    api.get_fn("/health", handle_health)
+    api.get_fn("/profile", handle_profile)
+    api.get_fn("/users", handle_users_list)
+    api.post_fn("/users", handle_users_create)
+    api.get_fn("/users/:id", handle_user_get)
+    api.get_fn("/posts", handle_posts_list)
+    api.get_fn("/posts/:id", handle_post_get)
+    api.post_fn("/echo", handle_echo)
 }
 
-fn main() -> i32 {
-    let p_res = resolve_port()
-    if p_res.is_err {
-        println("ERROR: " + p_res.err)
-        return 1
-    }
-    let port = p_res.ok
-
-    let app_res = App.bind(port)
-    if app_res.is_err {
-        println("ERROR: " + app_res.err)
-        return 1
-    }
-    let app = app_res.ok
+fn main() -> i32 ! string {
+    let port = resolve_port()?
+    let app = App.bind(port)?
     register_routes(app)
     let c_mw = cors()
-    let start_sec = now_ms() / 1000
 
     println("KilatJS (Pure Arca + arca-web + arca-crypto) listening on port:")
     println(port)
@@ -142,9 +146,7 @@ fn main() -> i32 {
             ctx.finish_log(app.log)
             continue
         }
-        let t0 = now_ns()
-        let rid = app.dispatch(ctx)
-        dispatch_route(ctx, rid, start_sec, t0)
+        app.dispatch_fn(ctx)
         ctx.finish_log(app.log)
     }
     0
