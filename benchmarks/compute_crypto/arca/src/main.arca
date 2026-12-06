@@ -1,5 +1,5 @@
 import { repeat } from "std/string"
-import { now_ms } from "std/time"
+import { Instant } from "std/time"
 import { sha256_hex } from "arca-crypto"
 
 fn count_primes(limit: i64) -> i64 {
@@ -25,18 +25,18 @@ fn count_primes(limit: i64) -> i64 {
 fn main() -> i32 {
     let chunk = repeat("A", 1024)
     let payload = repeat(chunk, 1024)
-    let t0 = now_ms()
+    let t0 = Instant.now()
     let mut digest = ""
     let mut i = 0
     while i < 100 {
         digest = sha256_hex(payload)
         i += 1
     }
-    let sha_ms = now_ms() - t0
+    let sha_ms = t0.elapsed_ms()
 
-    let t1 = now_ms()
+    let t1 = Instant.now()
     let primes = count_primes(200000)
-    let cpu_ms = now_ms() - t1
+    let cpu_ms = t1.elapsed_ms()
 
     println(`{"sha_ms":${sha_ms},"cpu_ms":${cpu_ms},"primes":${primes},"sha256":"${digest}"}`)
     0
