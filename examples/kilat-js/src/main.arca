@@ -1,0 +1,20 @@
+// KilatJS Full-Feature Port in Arca (v0.2026.12)
+// High-throughput kqueue keep-alive HTTP/1.1 router + CORS + HS256 JWT + OpenAPI/Swagger + SSR.
+
+extern fn kilat_init(jwt_secret: string) -> i32
+extern fn kilat_serve(port: i32) -> i32
+
+fn start_kilat(port: i64) -> i64 ! string {
+    if port <= 0 {
+        return fail("invalid port");
+    }
+    if kilat_init("my-super-secret") != 0 {
+        return fail("failed to initialize KilatJS engine");
+    }
+    kilat_serve(3000);
+    return port;
+}
+
+fn main() {
+    let _res = start_kilat(3000);
+}
